@@ -48,7 +48,12 @@ At startup the app asks GitHub Releases for the latest version. If it's newer:
 3. **Spreading it.** The build is copied the same way (temporary name, hash check, rename) into the `updates\` folder of every other group the player is in, so friends in those groups don't download it again. A group whose folder can't be written is noted in the activity log; its players download the build themselves. The newest two builds are kept in each `updates\`.
 4. **Installing.** With no session running, the app installs the build over the installed copy and restarts. A build without a matching hash from GitHub is never installed.
 
-The GitHub repository to check is set in `src\worldtorch\updater.py` (`GITHUB_REPOSITORY`); until it's set, the check is skipped. Each release needs an asset named `WorldTorch.exe` and a tag that is the version (for example `v0.2.0`).
+Updates come from the latest release of [noelGordon96/WorldTorch](https://github.com/noelGordon96/WorldTorch), set in `src\worldtorch\updater.py` (`GITHUB_REPOSITORY`). The app asks GitHub for `releases/latest`, which is the newest published release that isn't a draft or marked as a pre-release. With no release yet, the check fails quietly and the activity log says so. A release is only used if:
+
+- **Its tag is the version**, with or without a leading `v`: numbers separated by dots, optionally followed by `dev`, `a`, `b` or `rc` and a number (for example `v0.2.0`, `0.2.0`, `v1.0.0rc1`). Another tag is refused. The version is compared with the app's own (`__version__` in `src\worldtorch\__init__.py`), and only a newer one is installed, so bump `__version__` in the build to match the tag.
+- **It has an asset named exactly `WorldTorch.exe`**, the packaged exe.
+- **GitHub publishes the asset's SHA-256 digest** (`sha256:` and 64 hex digits). GitHub computes this itself for files uploaded to a release; there's nothing to add by hand. A release without a digest is never installed, and the downloaded file must match it.
+- **Its download link is `https://`**, which GitHub's always is.
 
 ## Conflict backups
 

@@ -50,9 +50,8 @@ from .claims import STALE_AFTER_SECONDS, ClaimKind, is_superseded
 from .shared_root import find_world_folders, safe_folder_name, updates_folder
 from .world import open_world
 
-# PLACEHOLDER: set to the app's GitHub repository ("owner/repo") once it
-# exists and is public. Until then the update check is skipped.
-GITHUB_REPOSITORY = "OWNER/REPO"
+# The app's GitHub repository ("owner/repo"), whose latest release is the update.
+GITHUB_REPOSITORY = "noelGordon96/WorldTorch"
 RELEASE_ASSET_NAME = "WorldTorch.exe"
 SHARED_BUILD_PREFIX = "WorldTorch-"
 REQUEST_TIMEOUT_SECONDS = 20
