@@ -1,0 +1,79 @@
+# ----------------------------------------------------------------------
+# Personal and player-specific files: never commit these.
+# The repo will be public, so anything tied to one player or one machine
+# stays out of it.
+# ----------------------------------------------------------------------
+
+# Local Claude settings (machine paths, permissions)
+.claude/
+
+# Claude's project instructions, kept local to this PC
+/CLAUDE.md
+
+# Personal launch scripts (e.g. the remote-session launcher)
+*.bat
+
+# Player identity, settings, and claims. In normal use these live in
+# AppData or the shared world folder, never here. These patterns catch
+# copies made while developing or testing.
+identity.*
+settings.ini
+settings.local.*
+*.local.*
+claims/
+maintenance/
+
+# World saves, autosaves, snapshots, and backups
+world_save/
+world_autosave/
+saves/
+snapshots/
+backups/
+test_worlds/
+*.fwl
+*.fwl.old
+*.db
+*.db.old
+# Valheim 1.0 world folders (a world is a folder of these files)
+*.fwl2
+*.db2
+*.chunks
+*.chunk
+*.ok
+cacheMinimap*
+# A player's copy of a real world, kept in the project folder for reading
+# the save format. It holds personal account details.
+TestWorld*/
+
+# Leftover temp files from spikes/onedrive_sync_check.py selftest
+_sync_probe_*
+
+# Logs
+*.log
+activity_log.txt
+
+# ----------------------------------------------------------------------
+# Python
+# ----------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ----------------------------------------------------------------------
+# Editors and OS
+# ----------------------------------------------------------------------
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store

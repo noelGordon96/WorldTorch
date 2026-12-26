@@ -1,0 +1,64 @@
+# Game profile: Valheim
+# The format is described in src/worldtorch/profiles.py.
+# What's known about Valheim's save format: docs/research/valheim-save-format.md
+
+format_version = 1
+name = "Valheim"
+
+[save]
+# Where Valheim keeps local (non-cloud) worlds on a player's machine. This
+# is not the Steam install folder. Used as is if it exists on the player's
+# PC; otherwise the player is asked once where Valheim saves.
+default_folder = "%USERPROFILE%\\AppData\\LocalLow\\IronGate\\Valheim\\worlds_local"
+
+# Since the 1.0 update a world is a folder named after it:
+#   _main.<N>.fwl2, .db2, .chunks, .ok   world metadata, data and save marker
+#   <x>_<y>__<a>_<b>.chunk               map chunks
+# N goes up with every save, and chunk names change too, so the world is the
+# whole folder, not a fixed list of files.
+world_folder = "{world}"
+
+# The minimap cache is rebuilt by the game, so it isn't copied.
+ignore = ["cacheMinimap*"]
+
+# A finished save leaves exactly one set of _main files; .ok is written last.
+finished_save = ["_main.*.fwl2", "_main.*.db2", "_main.*.chunks", "_main.*.ok"]
+
+# A Steam cloud world lives under Steam\userdata\<account>\892970\remote\worlds
+# instead, where the app can't copy it. Players are told to move it to local.
+steam_cloud_folder = "worlds/{world}"
+
+# A whole save takes about 1.5 s; wait until the files have stayed unchanged
+# this long before copying.
+settle_seconds = 10
+
+[launch]
+# Confirmed from a Steam install: Valheim\valheim.exe, app manifest 892970.
+process_name = "valheim.exe"
+steam_app_id = 892970
+# Shown as the game starts, so players load the right world and can join it.
+play_reminders = [
+    "Pick your character, then choose the world {world} from the list.",
+    "To let friends join, tick Start server and set a password before starting.",
+    "When you're done, quit the game normally. The world is put back after it closes.",
+]
+join_reminders = [
+    "Pick your character, then open the Join game tab.",
+    "Find {host}'s server for {world} in the list, or enter the join code {host} gives you.",
+    "You don't need to quit for anything to be saved: {host}'s game keeps the world.",
+]
+
+[log]
+# Valheim moves the last log to Player-prev.log when it starts.
+file = "%USERPROFILE%\\AppData\\LocalLow\\IronGate\\Valheim\\Player.log"
+previous_file = "%USERPROFILE%\\AppData\\LocalLow\\IronGate\\Valheim\\Player-prev.log"
+# Logged when a world loads, e.g. "ZNet.LoadWorld: MyWorld (MyWorld), save number 3".
+# The name appears twice, so names with brackets in them still match.
+world_loaded = 'ZNet\.LoadWorld: (?P<world>.+?) \((?:(?P=world)|[^()]*)\), save number \d+'
+# Logged when the loaded world closes. Seen in the 1.0 log on logging out to
+# the main menu as "<date> <time>: ZNet Shutdown", then a final world save.
+# Quitting straight from inside the world probably logs it too (not checked).
+world_closed = ': ZNet Shutdown\s*$'
+
+# Still to look into (three-tier save-frequency decision): Valheim's own
+# autosave interval and whether a save can be forced.

@@ -1,0 +1,1246 @@
+"""The launcher's main window: pick a shared world, then play it.
+
+Top: the app's name, Groups (each group: open its shared folder, rename it
+(optionally its folder too), or forget it on this PC; set up a new group, or add one a friend shared), Add world,
+and the player's name (click to change it).
+Left: a card for each shared world in all the player's groups together, each
+group's worlds coming from its own shared folder (shared root), with who has
+it and, at the bottom, the group's name (two groups can have worlds with the
+same name). Every world of a game uses the one save folder set for that
+game on this PC; if none is known yet, Play asks for it once.
+Right: the picked world's banner, what's going on, and a big Play button
+(or whatever the main action is right now), with the other actions beside.
+Bottom: the latest thing the launcher did; open it for the whole activity log.
+
+Pick before launch: the world is taken and copied in before the game
+starts, then a reminder says what was loaded and what to pick in the game.
+When someone else has the world, Join host starts the game without taking
+it. When the game exits, the world is put back and the result says
+whether anything changed.
+
+Play and Resume hide the window to the system tray once the world is being
+taken; the session keeps watching the game in the background. When the game
+closes, the world is put back and released, and the window comes back with
+the result. Closing the window with no session running exits the app;
+during a session it only hides to the tray.
+
+Only one session runs at a time. Statuses refresh in the background about
+every 15 seconds; another player's stopped session is only recognised
+after watching their claim not change for the stale time. At startup the
+app checks GitHub for a new build (updater.py). Unless a friend in any
+group is playing on an older version, it gets the build, copies it into
+every group's folder and, with no session running, installs it and restarts.
+"""
+
+import os
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu,
+    QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget,
+)
+
+from .. import __version__, installation, updater
+from ..app_config import SharedGroup, add_group, game_save_folder, move_group_folder, remove_group, rename_group
+from ..claims import STALE_AFTER_SECONDS
+from ..game import find_game_processes, launch_game
+from ..identity import rename_player
+from ..lock import LockOutcome, clear_maintenance, set_maintenance
+from ..saves import SaveError, read_snapshot
+from ..session import PlaySession, SessionError
+from ..shared_root import (
+    GroupFolderRenameError, find_world_folders, group_folder_name, group_name_from_folder, read_group_name,
+    rename_shared_root,
+)
+from ..shortcuts import ShortcutError, create_desktop_shortcut
+from ..storage import get_provider
+from . import theme
+from .artwork import GameIcons, GamePictures
+from .setup_dialogs import AddWorldWizard, ask_new_group, ask_save_folder, ask_shared_group, carry_out_add_world
+from .tasks import LineReporter, TaskRunner
+from .widgets import STATUS_PILLS, CardEntry, HeroBanner, WorldCardList
+from .world_status import (
+    CLEAR_MAINTENANCE, JOIN_HOST, PLAY, PUT_BACK, RESUME, SET_MAINTENANCE, TAKE_OVER, WorldState,
+    WorldStatusReader, combine_duplicate_copies,
+)
+
+RENAME_FOR_EVERYONE = "rename for everyone"
+RENAME_ON_THIS_PC_ONLY = "rename on this PC only"
+
+
+def ask_about_renaming_group_folder(parent, group, new_name, new_folder_name):
+    """When a group is renamed: rename it for everyone (the name in its
+    shared folder's marker file, and the folder renamed to new_folder_name
+    to match), or only on this PC? If the folder's name changes, with a
+    warning that every other member has to reconnect theirs. Returns
+    RENAME_FOR_EVERYONE, RENAME_ON_THIS_PC_ONLY, or None if
+    cancelled."""
+    folder_changes = group.path.name != new_folder_name
+    box = QMessageBox(parent)
+    box.setWindowTitle("Rename group")
+    box.setIcon(QMessageBox.Icon.Warning if folder_changes else QMessageBox.Icon.Question)
+    box.setText(f"Rename the group to \"{new_name}\" for everyone, or only on this PC?")
+    if folder_changes:
+        everyone = (f"For everyone: the new name goes into the group's shared folder, and the folder is renamed "
+                    f"from \"{group.path.name}\" to \"{new_folder_name}\" to match.\n\n"
+                    "Warning: every other member of the group will need to reconnect theirs. Their app will say the "
+                    "group's folder is missing; they pick Find it... and choose the renamed folder. Desktop "
+                    "shortcuts to the group's worlds need making again, and nobody can have one of its worlds "
+                    "while the folder is renamed.")
+    else:
+        everyone = (f"For everyone: the new name goes into the group's shared folder. The folder is already named "
+                    f"\"{new_folder_name}\", so nobody needs to reconnect.")
+    box.setInformativeText(
+        f"{everyone}\n\nOnly on this PC: the group is called \"{new_name}\" here, and nothing changes for anyone "
+        "else.")
+    folder_button = box.addButton("Rename for everyone", QMessageBox.ButtonRole.AcceptRole)
+    only_here_button = box.addButton("Only on this PC", QMessageBox.ButtonRole.ActionRole)
+    cancel_button = box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(only_here_button)
+    box.setEscapeButton(cancel_button)
+    box.exec()
+    clicked = box.clickedButton()
+    if clicked is folder_button:
+        return RENAME_FOR_EVERYONE
+    if clicked is only_here_button:
+        return RENAME_ON_THIS_PC_ONLY
+    return None
+
+
+REFRESH_INTERVAL_MILLISECONDS = 15_000
+ACTIVITY_LOG_HEIGHT = 170
+
+ACTION_LABELS = {
+    PLAY: "Play",
+    RESUME: "Resume",
+    PUT_BACK: "Put back",
+    JOIN_HOST: "Join host",
+    TAKE_OVER: "Take over",
+    SET_MAINTENANCE: "Maintenance...",
+    CLEAR_MAINTENANCE: "Clear maintenance",
+}
+APPLICATION_NAME = "WorldTorch"
+
+# Session phases: only while playing may the launcher be closed anyway.
+IDLE, STARTING, PLAYING, PUTTING_BACK = "idle", "starting", "playing", "putting back"
+
+
+def describe_heartbeat_problems(report):
+    """Lines for a heartbeat that wasn't all clear (empty if it was)."""
+    lines = []
+    if report.connection_lagging:
+        lines.append("The last heartbeat hasn't uploaded yet. This PC may be offline.")
+    for claim in report.competing_claims:
+        lines.append(f"Another session is running: {claim.player_name}.")
+    for claim in report.taken_over_by:
+        lines.append(f"{claim.player_name} took over your session (they judged it stopped).")
+    for path in report.conflicted_copies:
+        lines.append(f"Conflicted copy in the shared folder: {path.name}")
+    for problem in report.unreadable_files:
+        lines.append(f"Unreadable claim: {problem}")
+    return lines
+
+
+def blank_tray_icon():
+    """A plain placeholder for the tray until the app has its own icon: a
+    blank rounded tile in the theme's colours (a fully clear icon couldn't be
+    seen or clicked)."""
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QColor(theme.BORDER))
+    painter.setBrush(QColor(theme.SURFACE_RAISED))
+    painter.drawRoundedRect(QRectF(2.5, 2.5, 27, 27), 6, 6)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class SessionSignals(QObject):
+    """Tells the window, from the session's thread, which phase it's in."""
+    phase = Signal(str)
+
+
+class ReminderDialog(QDialog):
+    """Shown as the game starts: what came from the shared world, and what to
+    pick in the game (the launcher starts the game, not the world). It stays
+    on top of other windows, so the starting game doesn't cover it before
+    it's read."""
+
+    def __init__(self, parent, title, loaded_lines, reminder_lines, footer):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.setModal(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 18)
+        layout.setSpacing(10)
+        heading = QLabel(title)
+        heading.setObjectName("dialogTitle")
+        layout.addWidget(heading)
+        if loaded_lines:
+            layout.addWidget(self._section("FROM THE SHARED WORLD"))
+            layout.addWidget(self._text("\n".join(loaded_lines), muted=True))
+        if reminder_lines:
+            layout.addWidget(self._section("IN THE GAME"))
+            numbered = "\n".join(f"{number}.  {line}" for number, line in enumerate(reminder_lines, start=1))
+            layout.addWidget(self._text(numbered))
+        if footer:
+            layout.addSpacing(4)
+            layout.addWidget(self._text(footer, muted=True))
+        buttons = QDialogButtonBox()
+        ok_button = buttons.addButton("Got it", QDialogButtonBox.ButtonRole.AcceptRole)
+        ok_button.setObjectName("accentOutlineButton")
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
+        self.resize(580, self.sizeHint().height())
+
+    @staticmethod
+    def _section(text):
+        label = QLabel(text)
+        label.setObjectName("sectionTitle")
+        return label
+
+    @staticmethod
+    def _text(text, muted=False):
+        label = QLabel(text)
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        if muted:
+            label.setObjectName("mutedText")
+        return label
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, identity, open_world_folder=None, auto_refresh=True, shared_root=None, groups=None,
+                 open_world_id=None):
+        super().__init__()
+        self.identity = identity
+        # The player's groups, each with its own shared folder. A lone shared_root counts as one group.
+        # Without either (tests), no worlds are listed.
+        if groups is None and shared_root is not None:
+            groups = [SharedGroup(group_name_from_folder(shared_root), Path(shared_root))]
+        self.groups = list(groups) if groups is not None else None
+        self.group_names = {}  # world folder (lower case) -> its group's name, from the last refresh
+        self.tasks = TaskRunner(self)
+        self.reporter = LineReporter(self)
+        self.reporter.line.connect(self.log)
+        self.session_signals = SessionSignals(self)
+        self.session_signals.phase.connect(self._set_phase)
+        self.status_reader = WorldStatusReader()
+        self.icons = GameIcons()
+        self.pictures = GamePictures()
+        self.statuses = []
+        self.phase = IDLE
+        self.session_world_folder = None
+        self._refreshing = False
+        # --world-id (desktop shortcuts) or --world (shortcuts made before world IDs): the world to open.
+        self._pending_world_id = open_world_id or None
+        self._pending_world_folder = Path(open_world_folder) if open_world_folder else None
+        self._collected_lines = None  # lines reported while a session starts, for the reminder
+        self._auto_play_row = None  # --world-id or --world: the row to play once the statuses are read
+        self._world_task_running = False  # adding a world or changing maintenance
+        self._closing = False  # set as the app shuts down; background waits check it
+
+        self.setWindowTitle(APPLICATION_NAME)
+        self.resize(1180, 760)
+        self.setMinimumSize(900, 600)
+        self._build_widgets()
+        self._build_shortcuts()
+        self.reporter.line.connect(self._collect_line)
+        self._reminder_dialog = None
+        self._build_tray()
+        self._show_player()
+
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.setInterval(REFRESH_INTERVAL_MILLISECONDS)
+        self.refresh_timer.timeout.connect(self.refresh)
+        if auto_refresh:
+            self.refresh_timer.start()
+            QTimer.singleShot(0, self.refresh)
+
+    # --- Layout --------------------------------------------------------------------------
+
+    def _build_shortcuts(self):
+        QShortcut(QKeySequence("F5"), self, activated=self.refresh)
+        QShortcut(QKeySequence("Ctrl+N"), self, activated=self.add_world)
+
+    def _build_tray(self):
+        """The tray icon, where the window waits while the game runs. None
+        where Windows has no tray (then the window stays on screen)."""
+        self.tray = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        self.tray = QSystemTrayIcon(blank_tray_icon(), self)
+        self.tray.setToolTip(APPLICATION_NAME)
+        menu = QMenu(self)
+        menu.addAction("Show launcher", self.show_from_tray)
+        menu.addSeparator()
+        menu.addAction("Quit", self.quit_from_tray)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._tray_activated)
+        self.tray.show()
+
+    def _tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.show_from_tray()
+
+    def hide_to_tray(self, message=""):
+        """Hide the window to the tray (only if there is a tray)."""
+        if self.tray is None:
+            return
+        self.hide()
+        if message:
+            self.tray.showMessage(APPLICATION_NAME, message, QSystemTrayIcon.MessageIcon.Information, 5000)
+
+    def show_from_tray(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_from_tray(self):
+        if self.phase == IDLE:
+            self.close()
+        elif self._confirm_quit_during_session():
+            os._exit(0)  # see _confirm_quit_during_session
+
+    def _build_widgets(self):
+        # Top bar: name, Add world, player.
+        top_bar = QFrame()
+        top_bar.setObjectName("topBar")
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(20, 10, 16, 10)
+        accent_bar = QFrame()
+        accent_bar.setFixedSize(4, 24)
+        accent_bar.setStyleSheet(f"background: {theme.ACCENT}; border-radius: 2px;")
+        wordmark = QLabel("OFFLINE GAME SERVER")
+        wordmark.setObjectName("wordmark")
+        top_layout.addWidget(accent_bar)
+        top_layout.addSpacing(8)
+        top_layout.addWidget(wordmark)
+        top_layout.addStretch(1)
+        self.session_chip = QLabel()
+        self.session_chip.setStyleSheet(
+            f"color: {theme.ACCENT_TEXT}; background: {theme.ACCENT}; border-radius: 11px; padding: 3px 12px;"
+            "font-weight: 700;")
+        self.session_chip.hide()
+        top_layout.addWidget(self.session_chip)
+        top_layout.addSpacing(8)
+        self.groups_button = QPushButton("Groups")  # Qt adds the menu's arrow
+        self.groups_button.setObjectName("chipButton")
+        self.groups_button.setToolTip("Set up a new group, add one a friend shared with you, rename one, or "
+                                      "forget one on this PC.")
+        self.groups_menu = QMenu(self)
+        self.groups_menu.aboutToShow.connect(self._fill_groups_menu)
+        self.groups_button.setMenu(self.groups_menu)
+        top_layout.addWidget(self.groups_button)
+        top_layout.addSpacing(8)
+        add_button = QPushButton("+  Add world")
+        add_button.setObjectName("accentOutlineButton")
+        add_button.setToolTip("Join a shared world a friend set up, or set up a new one (Ctrl+N).")
+        add_button.clicked.connect(self.add_world)
+        top_layout.addWidget(add_button)
+        top_layout.addSpacing(8)
+        self.player_button = QPushButton()
+        self.player_button.setObjectName("chipButton")
+        self.player_button.setToolTip("Change your player name")
+        self.player_button.clicked.connect(self.rename_player)
+        top_layout.addWidget(self.player_button)
+
+        # Left: the world cards.
+        side_panel = QFrame()
+        side_panel.setObjectName("sidePanel")
+        side_panel.setFixedWidth(360)
+        side_layout = QVBoxLayout(side_panel)
+        side_layout.setContentsMargins(0, 14, 0, 0)
+        side_layout.setSpacing(0)
+        library_title = QLabel("   SHARED WORLDS")
+        library_title.setObjectName("sectionTitle")
+        side_layout.addWidget(library_title)
+        self.world_list = WorldCardList()
+        self.world_list.currentRowChanged.connect(self._show_selected)
+        self.world_list.activated.connect(lambda _row: self._run_main_action())
+        side_layout.addWidget(self.world_list, 1)
+
+        # Right: banner, details, actions.
+        self.hero = HeroBanner()
+        self.summary_label = QLabel()
+        self.summary_label.setObjectName("summaryText")
+        self.summary_label.setWordWrap(True)
+        self.details_label = QLabel()
+        self.details_label.setObjectName("mutedText")
+        self.details_label.setWordWrap(True)
+        self.details_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.details_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.details_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+
+        self.action_row = QHBoxLayout()
+        self.action_row.setContentsMargins(0, 0, 0, 0)
+        self.action_row.setSpacing(12)
+        self.action_row.addStretch(1)  # action buttons go in before it
+        self.action_buttons = []
+
+        self.shortcut_button = QPushButton("Desktop shortcut")
+        self.shortcut_button.setToolTip("A shortcut that opens the launcher straight to this world and plays it.")
+        self.shortcut_button.clicked.connect(self.make_shortcut)
+        self.open_folder_button = QPushButton("Open folder")
+        self.open_folder_button.clicked.connect(self.open_world_folder)
+        link_row = QHBoxLayout()
+        link_row.setContentsMargins(0, 0, 0, 0)
+        for button in (self.shortcut_button, self.open_folder_button):
+            button.setObjectName("linkButton")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            link_row.addWidget(button)
+        link_row.addStretch(1)
+
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(28, 22, 28, 18)
+        content_layout.setSpacing(12)
+        content_layout.addWidget(self.hero)
+        content_layout.addSpacing(8)
+        content_layout.addLayout(self.action_row)
+        content_layout.addSpacing(10)
+        content_layout.addWidget(self.summary_label)
+        content_layout.addWidget(self.details_label, 1)
+        content_layout.addLayout(link_row)
+
+        middle = QWidget()
+        middle_layout = QHBoxLayout(middle)
+        middle_layout.setContentsMargins(0, 0, 0, 0)
+        middle_layout.setSpacing(0)
+        middle_layout.addWidget(side_panel)
+        middle_layout.addWidget(content, 1)
+
+        # Bottom: latest activity, and the whole log when opened.
+        footer = QFrame()
+        footer.setObjectName("footerBar")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(16, 5, 12, 5)
+        self.activity_toggle = QPushButton("Activity  ▴")
+        self.activity_toggle.setObjectName("footerToggle")
+        self.activity_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.activity_toggle.clicked.connect(self._toggle_activity_log)
+        self.last_activity_label = QLabel()
+        self.last_activity_label.setObjectName("mutedText")
+        footer_layout.addWidget(self.activity_toggle)
+        footer_layout.addSpacing(6)
+        footer_layout.addWidget(self.last_activity_label, 1)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setObjectName("activityLog")
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(2000)
+        self.log_view.setFixedHeight(ACTIVITY_LOG_HEIGHT)
+        self.log_view.hide()
+
+        central = QWidget()
+        central_layout = QVBoxLayout(central)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+        central_layout.addWidget(top_bar)
+        central_layout.addWidget(middle, 1)
+        central_layout.addWidget(footer)
+        central_layout.addWidget(self.log_view)
+        self.setCentralWidget(central)
+        self._show_selected(-1)
+
+    def _toggle_activity_log(self):
+        showing = not self.log_view.isVisible()
+        self.log_view.setVisible(showing)
+        self.activity_toggle.setText("Activity  ▾" if showing else "Activity  ▴")
+
+    def _show_player(self):
+        self.player_button.setText(f"●  {self.identity.player_name}")
+        if self.tray is not None:
+            self.tray.setToolTip(APPLICATION_NAME if self.phase == IDLE else f"{APPLICATION_NAME}: {self.phase}")
+        if self.phase != IDLE:
+            self.session_chip.setText(f"Session: {self.phase}")
+            self.session_chip.show()
+        else:
+            self.session_chip.hide()
+
+    # --- Log -----------------------------------------------------------------------------
+
+    def log(self, text):
+        stamp = time.strftime('%H:%M:%S')
+        self.log_view.appendPlainText(f"{stamp}  {text}")
+        self.last_activity_label.setText(f"{stamp}  {text}")
+
+    def _collect_line(self, text):
+        if self._collected_lines is not None:
+            self._collected_lines.append(text)
+
+    # --- Statuses ------------------------------------------------------------------------
+
+    def refresh(self):
+        if self._refreshing:
+            return
+        self._refreshing = True
+        identity = self.identity
+        reader = self.status_reader
+        groups = list(self.groups) if self.groups is not None else None
+
+        def read_all():
+            # All groups' worlds together, by world name, then group.
+            found = [(folder, group.name) for group in groups or [] for folder in find_world_folders(group.path)]
+            found.sort(key=lambda pair: (pair[0].name.lower(), pair[1].lower()))
+            statuses = combine_duplicate_copies(
+                [reader.read(folder, identity, time.monotonic()) for folder, _group in found])
+            return statuses, {str(folder).lower(): group for folder, group in found}
+
+        self.tasks.run(read_all, lambda result: self._statuses_read(*result), self._refresh_failed)
+
+    def _refresh_failed(self, error):
+        self._refreshing = False
+        self.log(f"Couldn't refresh the worlds: {error}")
+
+    def _is_session_world(self, status):
+        return self.phase != IDLE and self.session_world_folder == str(status.folder).lower()
+
+    def _pill_for(self, status):
+        if self._is_session_world(status):
+            return self.phase.capitalize(), theme.ACCENT
+        return STATUS_PILLS[status.state]
+
+    def _card_entry(self, status):
+        pill_text, pill_colour = self._pill_for(status)
+        return CardEntry(
+            title=status.title,
+            game_name=status.profile.display_name if status.profile else "Unknown game",
+            summary=status.summary,
+            pill_text=pill_text,
+            pill_colour=pill_colour,
+            icon=self.icons.icon(status.game_executable),
+            seed=status.world.world_id if status.world else str(status.folder),
+            background=self._game_picture(status, "background"),
+            group_name=self._group_name(status),
+        )
+
+    def _group_name(self, status):
+        """The name of the group whose shared folder holds the status's world ("" without groups)."""
+        return self.group_names.get(str(status.folder).lower(), "")
+
+    def _game_picture(self, status, kind):
+        """One of Steam's cached pictures of the status's game ("background" or "logo"), or None."""
+        artwork = status.game_artwork
+        return self.pictures.picture(getattr(artwork, kind)) if artwork is not None else None
+
+    def _statuses_read(self, statuses, group_names=None):
+        self._refreshing = False
+        selected = self.selected_status()
+        selected_folder = str(selected.folder).lower() if selected else None
+        self.statuses = statuses
+        self.group_names = dict(group_names or {})
+        row_to_select = 0 if statuses else -1
+        for row, status in enumerate(statuses):
+            if str(status.folder).lower() == selected_folder:
+                row_to_select = row
+        self.world_list.blockSignals(True)
+        self.world_list.set_entries([self._card_entry(status) for status in statuses])
+        self.world_list.blockSignals(False)
+        if self._pending_world_id is not None or self._pending_world_folder is not None:
+            row_to_select = self._take_pending_world_row(row_to_select)
+        self.world_list.blockSignals(True)
+        self.world_list.setCurrentRow(row_to_select)
+        self.world_list.blockSignals(False)
+        self._show_selected(row_to_select)
+        if self._auto_play_row is not None:
+            row, self._auto_play_row = self._auto_play_row, None
+            if row == self.world_list.currentRow():
+                self._run_main_action()
+
+    def _take_pending_world_row(self, default_row):
+        """--world-id or --world: pick that world (and play it if it's free).
+        By ID, the world is found wherever its folder is now."""
+        world_id, folder = self._pending_world_id, self._pending_world_folder
+        self._pending_world_id = self._pending_world_folder = None
+        wanted = str(folder).lower().rstrip("\\/") if folder is not None else None
+        for row, status in enumerate(self.statuses):
+            if world_id is not None:
+                found = status.world is not None and status.world.world_id == world_id
+            else:
+                found = str(status.folder).lower().rstrip("\\/") == wanted
+            if found:
+                if status.state in (WorldState.FREE, WorldState.OWN_SESSION_UNCLOSED):
+                    self._auto_play_row = row
+                return row
+        if world_id is not None:
+            QMessageBox.information(self, "Shared world", "The world this desktop shortcut opens isn't in any of "
+                                    "your groups' shared folders. It may have been deleted, or be in a group this "
+                                    "PC doesn't have.")
+        else:
+            QMessageBox.information(self, "Shared world", f"{folder} isn't in any of your groups' shared folders. "
+                                    "Its desktop shortcut may be from before the world moved: make a new one.")
+        return default_row
+
+    def selected_status(self):
+        row = self.world_list.currentRow()
+        return self.statuses[row] if 0 <= row < len(self.statuses) else None
+
+    def _show_selected(self, _row):
+        status = self.selected_status()
+        for button in self.action_buttons:
+            self.action_row.removeWidget(button)
+            button.hide()  # it stays drawn until Qt gets round to deleting it
+            button.deleteLater()
+        self.action_buttons = []
+        has_world = status is not None and status.world is not None
+        self.shortcut_button.setEnabled(has_world)
+        self.open_folder_button.setEnabled(status is not None)
+        if status is None:
+            if self.statuses:
+                self.hero.set_world("", "", "", None, None)
+                self.summary_label.setText("Pick a world.")
+                self.details_label.setText("")
+            else:
+                self.hero.set_world("No shared worlds yet", "Add one to get started", "", None, None)
+                self.summary_label.setText("Add world sets up a new shared world in one of your groups. Worlds "
+                                           "friends set up show here by themselves.")
+                self.details_label.setText("Each group's shared worlds live in its own OneDrive folder that its "
+                                           "friends sync; use Groups to set up a new group or add one a friend "
+                                           "shared. Whoever plays takes the world, and it's put back when they're "
+                                           "done.")
+            return
+        # Keep the card's pill in step with the session phase.
+        row = self.world_list.currentRow()
+        if 0 <= row < self.world_list.count():
+            self.world_list.card(row).set_entry(self._card_entry(status))
+        game_name = status.profile.display_name if status.profile else str(status.folder)
+        group_name = self._group_name(status)
+        subtitle = f"{game_name}   ·   {group_name}" if group_name else game_name
+        self.hero.set_world(status.title, subtitle, status.world.world_id if status.world else str(status.folder),
+                            self.icons.icon(status.game_executable), self._pill_for(status),
+                            background=self._game_picture(status, "background"),
+                            logo=self._game_picture(status, "logo"))
+        self.summary_label.setText(status.summary)
+        details = status.details
+        if self._is_session_world(status):
+            details = f"Your session is {self.phase}. " + details if details else f"Your session is {self.phase}."
+        self.details_label.setText(details)
+        enabled = self.phase == IDLE and not self.tasks_busy_with_world()
+        for index, action in enumerate(status.actions):
+            primary = index == 0
+            button = QPushButton(ACTION_LABELS[action].upper() if primary else ACTION_LABELS[action])
+            button.setObjectName("primaryButton" if primary else "")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            if primary:
+                button.setDefault(True)
+                button.setMinimumHeight(56)
+                button.setMinimumWidth(220)
+            else:
+                button.setMinimumHeight(40)
+            button.setEnabled(enabled)
+            button.clicked.connect(lambda _checked=False, chosen=action: self.run_action(chosen))
+            self.action_row.insertWidget(len(self.action_buttons), button,
+                                         alignment=Qt.AlignmentFlag.AlignVCenter)
+            self.action_buttons.append(button)
+
+    def tasks_busy_with_world(self):
+        return self._world_task_running
+
+    def _set_world_task_running(self, running):
+        self._world_task_running = running
+        self._show_selected(self.world_list.currentRow())
+
+    # --- Actions -------------------------------------------------------------------------
+
+    def _run_main_action(self):
+        status = self.selected_status()
+        if status is not None and status.actions and self.phase == IDLE and not self.tasks_busy_with_world():
+            self.run_action(status.actions[0])
+
+    def run_action(self, action):
+        status = self.selected_status()
+        if status is None or status.world is None:
+            return
+        handlers = {
+            PLAY: lambda: self.start_session(status),
+            RESUME: lambda: self.start_session(status, resume_own=True),
+            TAKE_OVER: lambda: self.take_over(status),
+            PUT_BACK: lambda: self.put_back(status),
+            JOIN_HOST: lambda: self.join_host(status),
+            SET_MAINTENANCE: lambda: self.set_maintenance(status),
+            CLEAR_MAINTENANCE: lambda: self.clear_maintenance(status),
+        }
+        handlers[action]()
+
+    def _new_session(self, status):
+        """A session for the world, in its game's save folder on this PC. If
+        that isn't known yet, the player is asked once for the game."""
+        world, profile = status.world, status.profile
+        save_folder = game_save_folder(profile) or ask_save_folder(self, profile)
+        if save_folder is None:
+            raise SessionError(f"The launcher needs to know where {profile.display_name} saves on this PC before "
+                               f"it can copy \"{world.world_name}\" in.")
+        return PlaySession(world, self.identity, get_provider(world.storage_provider), status.profile,
+                           save_folder, report=self.reporter)
+
+    def _set_phase(self, phase):
+        self.phase = phase
+        if phase == IDLE:
+            self.session_world_folder = None
+        self._show_player()
+        self._show_selected(self.world_list.currentRow())
+
+    def start_session(self, status, resume_own=False, take_over=(), restore_snapshot_from=None):
+        """Take the world and copy it in (off the window's thread), then show
+        the reminder and play."""
+        try:
+            session = self._new_session(status)
+        except SessionError as error:
+            QMessageBox.warning(self, "Play", str(error))
+            return
+        self.session_world_folder = str(status.folder).lower()
+        self._collected_lines = []
+        self._set_phase(STARTING)
+        self.log(f"Claiming \"{status.world.world_name}\" (this takes about 20 seconds)...")
+        self.hide_to_tray(f"Taking \"{status.world.world_name}\" (about 20 seconds). The launcher waits here in "
+                          "the tray while you play, and comes back when the game closes.")
+
+        def start():
+            return session.start(take_over=take_over, resume_own=resume_own,
+                                 restore_snapshot_from=restore_snapshot_from)
+
+        self.tasks.run(start, lambda result: self._session_started(status, session, result),
+                       lambda error: self._session_failed(error, "Couldn't start the session"))
+
+    def _session_started(self, status, session, result):
+        loaded_lines, self._collected_lines = self._collected_lines or [], None
+        self.log(result.message)
+        if not result.acquired:
+            self._set_phase(IDLE)
+            self.show_from_tray()
+            self._show_start_refusal(status, result)
+            self.refresh()
+            return
+        self._set_phase(PLAYING)
+        profile = status.profile
+        reminders = profile.play_reminders(status.world.game_world_name)
+        # Its own window (no parent), so it stays up while the main window is in the tray.
+        dialog = ReminderDialog(
+            None, f"Starting {profile.display_name}: {status.world.world_name}", loaded_lines, reminders,
+            "The launcher waits in the system tray while you play. It keeps the world yours, and puts it back "
+            "when the game closes.")
+        self._reminder_dialog = dialog
+        dialog.show()
+        signals = self.session_signals
+
+        def play_and_finish():
+            def on_tick(report):
+                for line in describe_heartbeat_problems(report):
+                    self.reporter(line)
+            try:
+                exited = session.play(on_tick=on_tick)
+            except SessionError:
+                # The game never started, so the world copied in is unchanged:
+                # put it back so it isn't left held.
+                if session.lock is not None:
+                    signals.phase.emit(PUTTING_BACK)
+                    self.reporter("The game didn't start, so the world is being put back.")
+                    session.finish()
+                raise
+            if not exited:
+                return False, session.released_during_play
+            signals.phase.emit(PUTTING_BACK)
+            self.reporter("Putting the world back...")
+            return True, session.finish()
+
+        self.tasks.run(play_and_finish, lambda outcome: self._session_finished(status, *outcome),
+                       lambda error: self._session_failed(error, "The session stopped"))
+
+    def _show_start_refusal(self, status, result):
+        box = QMessageBox(self)
+        box.setWindowTitle(status.world.world_name)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(result.message)
+        details = [f"Conflicted copy: {path.name}" for path in result.conflicted_copies]
+        details += [f"Unreadable: {problem}" for problem in result.unreadable_files]
+        if details:
+            box.setDetailedText("\n".join(details))
+        join_button = None
+        if result.outcome in (LockOutcome.HELD_BY_OTHER, LockOutcome.CONTESTED) and result.blocking_claims:
+            join_button = box.addButton("Join host", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if join_button is not None and box.clickedButton() is join_button:
+            hosts = tuple(claim.player_name for claim in result.blocking_claims)
+            self._join(status, hosts)
+
+    def _session_finished(self, status, exited, result):
+        self._set_phase(IDLE)
+        self.show_from_tray()
+        title = status.world.world_name
+        if result is None:
+            self.refresh()
+            return
+        if result.backup_folder:
+            self.log(f"The previous version is kept in {result.backup_folder}")
+        self.log(result.message)
+        if exited:
+            heading = "The game closed and the world was put back." if result.changed else "The game closed."
+            QMessageBox.information(self, title, f"{heading}\n\n{result.message}")
+        else:
+            QMessageBox.information(
+                self, title, f"{status.profile.display_name} loaded a different world, so the shared world was "
+                f"put back and released while the game keeps running.\n\n{result.message}")
+        self.refresh()
+
+    def _session_failed(self, error, heading):
+        self._collected_lines = None
+        self._set_phase(IDLE)
+        self.show_from_tray()
+        if isinstance(error, (SessionError, SaveError, OSError, ValueError)):
+            self.log(f"{heading}: {error}")
+            QMessageBox.warning(self, heading, str(error))
+        else:
+            self.log(f"{heading}: unexpected error: {error!r}")
+            QMessageBox.critical(self, heading, f"Unexpected error: {error!r}")
+        self.refresh()
+
+    def take_over(self, status):
+        names = ", ".join(claim.player_name for claim in status.stopped_claims)
+        snapshots = [read_snapshot(status.world, status.profile, claim.player_id) for claim in status.stopped_claims]
+        snapshots = [item for item in snapshots if item is not None]
+        box = QMessageBox(self)
+        box.setWindowTitle("Take over")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"{names}'s session seems to have stopped. Take over the world from them?")
+        box.setInformativeText("Only do this if they really aren't playing: ask them first if you can. They're "
+                               "told you took over when they come back.")
+        restore_button = None
+        if snapshots:
+            restore_button = box.addButton(f"Take over, continue from {snapshots[0].player_name}'s snapshot",
+                                           QMessageBox.ButtonRole.AcceptRole)
+            box.setDetailedText(f"{snapshots[0].player_name} left a snapshot from "
+                                f"{snapshots[0].taken_at_local_clock}. It holds progress from their session that "
+                                "was never put back. Without it, you start from the last save put back.")
+        plain_button = box.addButton("Take over, from the last save" if snapshots else "Take over",
+                                     QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is restore_button and restore_button is not None:
+            self.start_session(status, take_over=status.stopped_claims, restore_snapshot_from=snapshots[0])
+        elif clicked is plain_button:
+            self.start_session(status, take_over=status.stopped_claims)
+
+    def put_back(self, status):
+        try:
+            session = self._new_session(status)
+            problem = session.upload_problem()
+        except (SessionError, OSError, ValueError) as error:
+            QMessageBox.warning(self, "Put back", str(error))
+            return
+        if problem:
+            QMessageBox.warning(self, "Put back", problem)
+            return
+        if find_game_processes(status.profile.process_name):
+            QMessageBox.warning(self, "Put back", f"Close {status.profile.display_name} first.")
+            return
+        self.session_world_folder = str(status.folder).lower()
+        self._set_phase(PUTTING_BACK)
+        self.log(f"Putting \"{status.world.world_name}\" back from your unclosed session...")
+
+        def upload():
+            result = session.start(resume_own=True)
+            if not result.acquired:
+                return result, None
+            return result, session.finish()
+
+        def done(outcome):
+            lock_result, put_back_result = outcome
+            if put_back_result is None:
+                self._set_phase(IDLE)
+                self.log(lock_result.message)
+                QMessageBox.warning(self, "Put back", lock_result.message)
+                self.refresh()
+                return
+            self._session_finished(status, True, put_back_result)
+
+        self.tasks.run(upload, done, lambda error: self._session_failed(error, "Couldn't put the world back"))
+
+    def join_host(self, status):
+        self._join(status, status.host_names)
+
+    def _join(self, status, host_names):
+        """Start the game without taking the world, to join the host's session."""
+        profile = status.profile
+        host = ", ".join(host_names) or "the host"
+        running = bool(find_game_processes(profile.process_name))
+        if not running:
+            if launch_game(profile):
+                self.log(f"Starting {profile.display_name} to join {host}...")
+            else:
+                self.log(f"Start {profile.display_name} now to join {host}.")
+        reminders = profile.join_reminders(status.world.game_world_name, host)
+        dialog = ReminderDialog(
+            self, f"Join {host}: {status.world.world_name}", [], reminders,
+            f"You don't take the world when you join, so the launcher doesn't need to stay open. {host} "
+            "needs to have started the world as a server.")
+        dialog.show()
+
+    def set_maintenance(self, status):
+        note, accepted = QInputDialog.getText(
+            self, "Maintenance", "Put the world in maintenance, so nobody starts playing it.\n"
+            "What's going on (shown to the other players)?")
+        if not accepted or not note.strip():
+            return
+        world, identity = status.world, self.identity
+        self._set_world_task_running(True)
+        self.log("Setting maintenance...")
+
+        def work():
+            return set_maintenance(world, identity, get_provider(world.storage_provider), note)
+
+        def done(result):
+            self._set_world_task_running(False)
+            self.log(result.message)
+            for claim in result.active_sessions:
+                self.log(f"Note: {claim.player_name} is playing right now.")
+            self.refresh()
+
+        self.tasks.run(work, done, lambda error: self._world_task_failed(error, "Maintenance"))
+
+    def clear_maintenance(self, status):
+        world, identity = status.world, self.identity
+        self._set_world_task_running(True)
+        self.log("Clearing maintenance...")
+
+        def done(result):
+            self._set_world_task_running(False)
+            self.log(result.message)
+            self.refresh()
+
+        self.tasks.run(lambda: clear_maintenance(world, identity, get_provider(world.storage_provider)), done,
+                       lambda error: self._world_task_failed(error, "Maintenance"))
+
+    def _world_task_failed(self, error, heading):
+        self._set_world_task_running(False)
+        self.log(f"{heading}: {error}")
+        QMessageBox.warning(self, heading, str(error))
+        self.refresh()
+
+    def make_shortcut(self):
+        status = self.selected_status()
+        if status is None or status.world is None:
+            return
+        world = status.world
+        icon_file = status.game_executable  # the shortcut shows the game's own icon, if it was found
+
+        def done(path):
+            self.log(f"Made a desktop shortcut: {path}")
+            QMessageBox.information(self, "Desktop shortcut", f"Made {Path(path).name} on your desktop. It opens "
+                                    f"the launcher straight to \"{world.world_name}\" and plays it.")
+
+        def failed(error):
+            message = str(error) if isinstance(error, ShortcutError) else repr(error)
+            self.log(message)
+            QMessageBox.warning(self, "Desktop shortcut", message)
+
+        self.tasks.run(lambda: create_desktop_shortcut(world, icon_file=icon_file), done, failed)
+
+    def open_world_folder(self):
+        status = self.selected_status()
+        if status is None:
+            return
+        try:
+            os.startfile(status.folder)
+        except OSError as error:
+            QMessageBox.warning(self, "Open folder", str(error))
+
+    def add_world(self):
+        if self.groups is not None and not self.groups:
+            QMessageBox.information(self, "Add world", "A shared world lives in a group's shared folder. Set up a "
+                                    "group first, or add one a friend shared with you (Groups).")
+            return
+        wizard = AddWorldWizard(self, groups=self.groups)
+        if wizard.exec() != QDialog.DialogCode.Accepted:
+            return
+        request = wizard.request()
+        identity = self.identity
+        self._set_world_task_running(True)
+
+        def done(world):
+            self._set_world_task_running(False)
+            self._pending_world_id = self._pending_world_folder = None
+            self.refresh()
+
+        def failed(error):
+            self._set_world_task_running(False)
+            self.log(f"Adding the world failed: {error}")
+            extra = ""
+            if (request.folder / "world.json").exists():
+                extra = ("\n\nThe shared world was created, but nothing was imported. It's in the list; you can "
+                         "play it, or remove its folder and add it again once that's fixed.")
+            QMessageBox.warning(self, "Add world", f"{error}{extra}")
+            self.refresh()
+
+        self.tasks.run(lambda: carry_out_add_world(request, identity, self.reporter), done, failed)
+
+    # --- Groups --------------------------------------------------------------------------
+
+    def _fill_groups_menu(self):
+        """The Groups menu: each group (a submenu to open its shared folder, or
+        rename it, or forget it on this PC), then New group and Add a shared group."""
+        menu = self.groups_menu
+        menu.clear()
+        for group in self.groups or []:
+            missing = "" if group.path.is_dir() else "  (folder not found)"
+            submenu = menu.addMenu(f"{group.name}{missing}")
+            submenu.setToolTip(str(group.path))
+            submenu.setToolTipsVisible(True)
+            open_action = submenu.addAction("Open its shared folder",
+                                            lambda folder=group.path: self._open_folder(folder))
+            open_action.setToolTip(str(group.path))
+            open_action.setEnabled(not missing)
+            submenu.addAction("Rename this group...", lambda chosen=group: self.rename_group(chosen))
+            submenu.addAction("Forget this group on this PC...", lambda chosen=group: self.forget_group(chosen))
+        if self.groups:
+            menu.addSeparator()
+        menu.addAction("New group...", self.new_group)
+        menu.addAction("Add a shared group...", self.add_shared_group)
+
+    def _open_folder(self, folder):
+        try:
+            os.startfile(folder)
+        except OSError as error:
+            QMessageBox.warning(self, "Open folder", f"Couldn't open {folder}: {error}")
+
+    def new_group(self):
+        """Set up a new group: its name and where its shared folder goes."""
+        self._keep_group(ask_new_group(self, self.groups or []), "Set up the group")
+
+    def add_shared_group(self):
+        """Add a group a friend shared: pick its folder."""
+        self._keep_group(ask_shared_group(self, self.groups or []), "Added the group")
+
+    def _keep_group(self, group, verb):
+        if group is None:
+            return
+        try:
+            self.groups = add_group(group.name, group.path)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Groups", f"Couldn't save the group: {error}")
+            return
+        self.log(f"{verb} \"{group.name}\" ({group.path}). Its worlds show here once its folder has synced.")
+        self.refresh()
+
+    def rename_group(self, group, new_name=None):
+        """Rename a group (asks for the name unless new_name is given). When
+        its shared folder doesn't already carry the new name (in its marker
+        file and as WorldTorch (<new name>)), the player chooses to rename it
+        for everyone (rename_shared_root: the marker and the folder, after a
+        warning that every other member has to reconnect theirs if the folder
+        is renamed) or only on this PC (ask_about_renaming_group_folder).
+        Not while a session or world task runs. Returns True if anything
+        was renamed."""
+        if self.phase != IDLE or self.tasks_busy_with_world():
+            QMessageBox.information(self, "Rename group", "Rename a group once the launcher is done with what it's "
+                                    "doing (a session, or setting up a world).")
+            return False
+        if new_name is None:
+            new_name, accepted = QInputDialog.getText(self, "Rename group", "The group's name on this PC:",
+                                                      text=group.name)
+            if not accepted:
+                return False
+        new_name = new_name.strip()
+        if not new_name:
+            return False
+        if any(other.name.casefold() == new_name.casefold() and other.path != group.path
+               for other in self.groups or []):
+            QMessageBox.warning(self, "Groups", f"Couldn't rename the group: you already have a group called "
+                                f"\"{new_name}\".")
+            return False
+        try:
+            new_folder_name = group_folder_name(new_name)
+        except ValueError:
+            new_folder_name = None  # no folder can be named after it; the name alone can still change
+        choice = RENAME_ON_THIS_PC_ONLY
+        if new_folder_name and group.path.is_dir() and (group.path.name != new_folder_name
+                                                        or read_group_name(group.path) != new_name):
+            choice = ask_about_renaming_group_folder(self, group, new_name, new_folder_name)
+            if choice is None:
+                return False
+        if choice == RENAME_ON_THIS_PC_ONLY and new_name == group.name:
+            return False
+        folder = group.path
+        if choice == RENAME_FOR_EVERYONE:
+            try:
+                folder = rename_shared_root(group.path, new_name)
+                self.groups = move_group_folder(group.path, folder)
+            except (GroupFolderRenameError, OSError, ValueError) as error:
+                QMessageBox.warning(self, "Rename group", str(error))
+                return False
+        try:
+            self.groups = rename_group(folder, new_name)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Groups", f"Couldn't rename the group: {error}")
+            return False
+        if choice == RENAME_FOR_EVERYONE and str(folder) != str(group.path):
+            self.log(f"Renamed the group \"{group.name}\" to \"{new_name}\" for everyone, and its shared folder to "
+                     f"{folder}. Every other member needs to reconnect theirs: when their app says the folder is "
+                     "missing, they pick Find it... and choose the renamed folder.")
+        elif choice == RENAME_FOR_EVERYONE:
+            self.log(f"Renamed the group \"{group.name}\" to \"{new_name}\" for everyone. Its shared folder was "
+                     "already named to match.")
+        else:
+            self.log(f"Renamed the group \"{group.name}\" to \"{new_name}\" on this PC. Its shared folder wasn't "
+                     "touched.")
+        self.refresh()
+        return True
+
+    def forget_group(self, group, confirm=True):
+        """Forget a group on this PC, once the player confirms: it leaves the
+        list and its worlds stop showing. Its shared folder and its worlds
+        aren't touched, so adding the group again brings it all back. Not while a session or world task runs."""
+        if self.phase != IDLE or self.tasks_busy_with_world():
+            QMessageBox.information(self, "Forget group", "Forget a group once the launcher is done with what it's "
+                                    "doing (a session, or setting up a world).")
+            return False
+        if confirm:
+            answer = QMessageBox.question(
+                self, "Forget group",
+                f"Forget the group \"{group.name}\" on this PC? Its worlds stop showing here.\n\nIts shared folder "
+                f"({group.path}) and its worlds aren't touched, and the other players keep the group. You can add "
+                "it again later with Groups > Add a shared group.")
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        try:
+            self.groups = remove_group(group.path)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Groups", f"Couldn't forget the group: {error}")
+            return False
+        self.log(f"Forgot the group \"{group.name}\" on this PC. Its shared folder wasn't touched.")
+        self.refresh()
+        return True
+
+    def rename_player(self):
+        name, accepted = QInputDialog.getText(self, "Player name", "Your player name:", text=self.identity.player_name)
+        if not accepted or not name.strip() or name.strip() == self.identity.player_name:
+            return
+        if self.phase != IDLE:
+            QMessageBox.information(self, "Player name", "Change your name after this session.")
+            return
+        try:
+            self.identity = rename_player(name)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Player name", str(error))
+            return
+        self.log(f"Your player name is now {self.identity.player_name}. Others see it from your next claim.")
+        self._show_player()
+
+    # --- Closing -----------------------------------------------------------------------------
+
+    def closeEvent(self, event):
+        if self.phase == IDLE:
+            # No game running: exit fully (the app doesn't quit by itself
+            # when its last window closes, since it can wait in the tray).
+            self._shut_down()
+            event.accept()
+            QApplication.quit()
+            return
+        if self.tray is not None:
+            # A session is running: keep watching the game from the tray.
+            event.ignore()
+            self.hide_to_tray("Still running in the tray: the world is put back when the game closes.")
+            return
+        if self._confirm_quit_during_session():
+            event.accept()
+            os._exit(0)
+        event.ignore()
+
+    def _shut_down(self):
+        self._closing = True  # stops the update check's watching, so waiting for tasks doesn't hang
+        self.refresh_timer.stop()
+        self.tasks.wait_for_all()
+        if self.tray is not None:
+            self.tray.hide()
+
+    def _confirm_quit_during_session(self):
+        """Ask whether to quit while a session runs. True means quit now: the
+        session thread is waiting on the game, so the caller ends the process
+        like a crash. The claim stays active, and Resume or Put back recovers it."""
+        if self.phase != PLAYING:
+            QMessageBox.warning(self, APPLICATION_NAME, f"The launcher is {self.phase} the world. Wait until "
+                                "it's done, so the world isn't left half copied.")
+            return False
+        box = QMessageBox(self)
+        box.setWindowTitle(APPLICATION_NAME)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText("You're playing the shared world. Close the game first: the launcher puts the world back "
+                    "when the game closes.")
+        box.setInformativeText("If you close the launcher anyway, the world stays yours and other players can't "
+                               "play it until you open the launcher again and use Resume or Put back. After "
+                               f"about {round(STALE_AFTER_SECONDS / 60)} minutes they can take it over.")
+        close_anyway = box.addButton("Close anyway", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Keep playing", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return box.clickedButton() is close_anyway
+
+    # --- Updates -------------------------------------------------------------------------
+
+    def check_for_updates(self):
+        """Ask GitHub for a newer build off the window's thread. Hold it back
+        while a friend in any group plays on an older version (watching their
+        claims for up to the stale time). Otherwise get a verified copy (from
+        any group's folder if a friend already fetched it), copy it into every
+        group's folder, then install it and restart if no session is running."""
+        if not updater.is_configured():
+            self.log("Update check skipped: no GitHub repository is set for updates yet.")
+            return
+        shared_roots = [group.path for group in self.groups or [] if group.path.is_dir()]
+        group_names = {str(group.path).lower(): group.name for group in self.groups or []}
+        player_name, player_id = self.identity.player_name, self.identity.player_id
+
+        def work():
+            release = updater.fetch_latest_release()
+            if not updater.is_newer(release.version, __version__):
+                return release, None, []
+            held_back_by = updater.find_older_version_sessions(shared_roots, release.version, player_id,
+                                                               should_stop=lambda: self._closing)
+            if held_back_by:
+                return release, None, held_back_by
+            build, not_copied = updater.prepare_update_for_groups(release, player_name, shared_roots)
+            for root in not_copied:
+                self.reporter(f"Couldn't copy version {release.version} into the group "
+                              f"\"{group_names.get(str(root).lower(), root.name)}\"; its players download it "
+                              "themselves.")
+            return release, build, []
+
+        self.tasks.run(work, self._update_ready, lambda error: self.log(f"Update check: {error}"))
+
+    def _update_ready(self, outcome):
+        release, build, held_back_by = outcome
+        if held_back_by:
+            group_names = {str(group.path).lower(): group.name for group in self.groups or []}
+            playing = "; ".join(
+                f"{item.player_name} in \"{item.world_name}\" ({group_names.get(str(item.group_root).lower(), '')}, "
+                f"version {item.app_version or 'older'})" for item in held_back_by)
+            self.log(f"Version {release.version} is available, but held back: a friend is playing on an older "
+                     f"version ({playing}). It's tried again the next time you open the launcher.")
+            return
+        if build is None:
+            self.log(f"Up to date (version {__version__}).")
+            return
+        if not installation.is_installed_copy():
+            self.log(f"Version {release.version} is available (running from source, so it isn't installed).")
+            return
+        if self.phase != IDLE or self.tasks_busy_with_world():
+            self.log(f"Version {release.version} is ready. It installs the next time you open the launcher.")
+            return
+        try:
+            installed = updater.install_update(build, release)
+        except (OSError, updater.UpdateError) as error:
+            self.log(f"Couldn't install version {release.version}: {error}")
+            return
+        self.log(f"Updated to version {release.version}. Restarting...")
+        if self.tray is not None:
+            self.tray.showMessage(APPLICATION_NAME, f"Updated to version {release.version}. Restarting...",
+                                  QSystemTrayIcon.MessageIcon.Information, 3000)
+        self._shut_down()
+        installation.launch(installed, QApplication.arguments()[1:])
+        QApplication.quit()

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "worldtorch"
+dynamic = ["version"]
+description = "Share one game world among friends through a cloud folder such as OneDrive."
+readme = "README.md"
+requires-python = ">=3.12"
+# Keep in step with requirements.txt.
+dependencies = [
+    "psutil>=7.2",
+    "PySide6-Essentials>=6.10",
+]
+
+[tool.setuptools.dynamic]
+version = { attr = "worldtorch.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

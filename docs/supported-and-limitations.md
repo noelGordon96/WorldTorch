@@ -1,0 +1,8 @@
+# Supported and limitations
+
+What the app supports, and what it doesn't do. Each entry says what happens and what to do about it.
+
+- **Game art is Steam only.** The pictures on a world's card and banner come from Steam's library cache on your PC, and the game's icon comes from its exe, found through Steam. A game with no Steam app ID in its profile shows a plain card: the app's own banner, with the game's first letter in place of its icon.
+- **Only Steam games are launched by the app.** The app starts a game through Steam, using the Steam app ID in its profile. For any other game, the app says when to start it and you start it yourself; the app waits for the game to open, then watches it and puts the world back when it closes, as usual. The same goes for Join host.
+- **One busy group can hold your update back for all your groups.** An update waits while a friend in any of your groups is playing on an older version of the app, so your new version never meets their world mid-session. Until they finish, you keep your current version in every group, even groups where nobody is playing. The app tries again the next time you open it, and the activity log says who held it back.
+- **Non-native mods and mod launchers aren't supported yet.** Mods a game supports itself, such as Steam Workshop mods, should work as things are now. Mods added from outside the game, and games started through a separate mod launcher, significantly complicate how the app handles a game, so they aren't supported yet. The app shares only the world: it doesn't check that every player has the same mods. A modded world opened without its mods can lose its modded items for good, so make sure everyone has the same mods installed before playing.

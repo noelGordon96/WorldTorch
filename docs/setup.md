@@ -1,0 +1,83 @@
+# Setup guide
+
+For whoever sets up WorldTorch for a group. It covers first-time setup and the recovery commands that are deliberately left out of the app's normal help.
+
+> The packaged exe isn't built yet. Until then, install from the repo folder once with `python -m pip install -e .`, then run the window with `python -m worldtorch.gui` and the commands below with `python -m worldtorch ...`. The window does steps 1 to 4 itself.
+
+## Layout
+
+A **group** is a set of friends who share worlds. Everything a group shares lives in its own **shared root** folder, named after the group and shared with those friends once:
+
+```
+WorldTorch (Weekend Crew)\     the shared root, named by whoever set the group up
+    worldtorch.json             marks the folder as a group's shared root, with the group's name
+    Valheim\                    a folder per game
+        My World\               a folder per world (world.json, claims\, save\, backups\, ...)
+    updates\                    new builds of the app, copied in by the first player to download one
+```
+
+A shared root made before the app was called WorldTorch has `offline_game_server.json` instead. It still works: the app reads and writes that marker where it is and doesn't rename it, so a friend on an older build still sees the folder.
+
+A player can belong to several groups. Each group's folder is separate, so a group only sees its own worlds; the window lists the worlds of all the player's groups together, with each card showing its group's name.
+
+The app installs on each PC, never in a shared root: the packaged exe, `WorldTorch.exe`, copies itself to `%LOCALAPPDATA%\Programs\WorldTorch` on first run and adds a Start menu shortcut. Each PC keeps a small config in `%APPDATA%\WorldTorch\config.json` with the player's identity and their groups: each group's name and where its shared root is on that PC, and where each game saves on that PC (`game_save_folders`, one folder per game, used for every world of that game). Local backups sit next to it. A PC set up before the app was called WorldTorch has these in `%APPDATA%\OfflineGameServer`; that folder is renamed to `WorldTorch` the first time the app starts, so nothing is lost (if it can't be renamed, it's used where it is). Older builds kept the identity alone in `identity.json`; it's read and carried into `config.json` automatically. Builds with a single group kept its folder as `shared_root` in the config; that's read as one group, named from its folder (`WorldTorch (Shared)` becomes "Shared").
+
+## Setting up a group
+
+1. **The group, once.** Whoever sets the group up chooses **Create a group** on first run (or **Groups > New group** in the window later), gives it a name (say, Weekend Crew) and picks where its folder goes (their OneDrive by default, or anywhere their friends can sync). The app makes `WorldTorch (Weekend Crew)` there, with the name in its marker file. They share that folder with every player. Each friend adds it to their OneDrive (Add shortcut to My files) and chooses **Add a shared group** on first run (or **Groups > Add a shared group** later), picking that folder. If its name clashes with a group they already have, they're asked what to call it on their PC.
+2. **Each player, once:** the app asks for the player's name on first run (or `identity create "Name"` on the command line). It's stored on that PC only.
+3. **The world, once.** In the window, **Add world** creates it in the group you pick, as `<shared root>\<Game>\<World>`, optionally starting from a world already on this PC. On the command line: `world create "<shared root>\Valheim\My World" --name "My World" --game valheim`. Add `--import` to start from a world you already play: it's put in as version 1, then moved out of the game's save folder into a local backup. From then on the world is only in a player's game while they have it checked out.
+4. **Each player, once per game:** every world in the shared root shows in the window by itself, ready to play; there's nothing to set up per world. Every world of a game saves to the same folder on a PC, so the launcher keeps one save folder per game. If the profile's usual folder exists on this PC, it's used without asking; otherwise the first **Play** asks where the game saves, and that answer is used for every world of that game. Adding a world in the window records the folder picked there too. On the command line: `game save-folder valheim` shows it, `--use-default` accepts the usual folder, and `--set PATH` gives another.
+5. **Local worlds only.** In Valheim the world must be a local world, not a Steam cloud world. The launcher checks this before every session.
+
+**A group's folder that's missing** at startup (renamed, the OneDrive shortcut added somewhere else, or the group's owner stopped sharing it) is reported, and the player chooses: **Find it** (pick where the folder is now), **Remove from this PC** (forget the group here; its shared folder and worlds aren't touched), or **Not now** (keep it; its worlds don't show until the folder is back, and the question comes up again next time). A group is never dropped without the player saying so, and never pointed at another group's folder: **Find it** refuses a folder another of your groups already uses, and asks first if the folder's marker file names a different group (say it was renamed for everyone). A found folder keeps the group's name. The exception is a name only guessed from the old folder's name (a group from a single-group build, whose marker file has no name): that name is guessed again from the new folder, so `WorldTorch (Shared)` gives "Shared". A marker file that names the group always wins.
+
+**Renaming a group**: **Groups > (the group) > Rename this group** in the window, not while a session runs. The group keeps its place in the list, and two of your groups can't share a name. Unless the shared folder already carries the new name (in its marker file, and named `WorldTorch (<new name>)`), the app asks:
+
+- **Only on this PC:** only this PC's name for the group changes. The shared folder, its name and its marker file aren't touched, and the other players keep their own name for the group.
+- **Rename for everyone:** the new name is written into the shared folder's marker file, and the folder is renamed to `WorldTorch (<new name>)` next to where it is, so the two always match. This PC follows it (the group points at the new folder, and its worlds are found by scanning that folder, so nothing else changes). If the folder's name changes, a warning comes with the choice: every other member of the group then has to reconnect theirs. Their app says the group's folder is missing, and they pick **Find it** and choose the renamed folder; since the marker now names the group, their app takes that name. Desktop shortcuts to the group's worlds keep working (they find each world by its ID); ones made before that, which name the folder, need making again. Renaming the folder is refused while anyone has one of the group's worlds (or one is in maintenance), or if a folder with the new name is already there. OneDrive refuses some folder renames; if it does, the marker keeps its old name and nothing changes, and you can rename the folder in File Explorer or on OneDrive's website, pick it with **Find it**, and rename the group again. If the folder is already named to match, only the marker changes and nobody needs to reconnect.
+
+**Forgetting a group** on one PC: **Groups > (the group) > Forget this group on this PC** in the window, after a confirmation, and not while a session runs. The group leaves that PC's list and its worlds stop showing. Its shared folder and its worlds are left alone, so adding the group again later (**Groups > Add a shared group**) brings everything back. The other players keep the group.
+
+## Updates
+
+At startup the app asks GitHub Releases for the latest version. If it's newer:
+
+1. **Held back while a friend plays on an older version.** Every claim records the app version that wrote it. If any world in any of the player's groups has another player's live session claim from an older version (or from a build before versions were recorded), the update is skipped this time and the activity log says who and where. A claim counts as live once its heartbeat changes while the app watches it (for up to 3 minutes, the stale time, on this PC's clock), or at once if its put-back failed. A stale claim, one that stays unchanged for the whole 3 minutes (a crash), is ignored, as are released, taken-over and maintenance claims. One busy group holds the update back for all the player's groups.
+2. **Getting the build.** The app takes a finished copy from the `updates\` folder of any of the player's groups when its SHA-256 hash matches the one GitHub publishes. Otherwise it downloads the build to a temp file on this PC (named with the player's name), checks the hash, copies it into the first group's `updates\` under a temporary name and renames it into place. If a friend's finished copy appeared meanwhile, the local file is deleted and theirs used.
+3. **Spreading it.** The build is copied the same way (temporary name, hash check, rename) into the `updates\` folder of every other group the player is in, so friends in those groups don't download it again. A group whose folder can't be written is noted in the activity log; its players download the build themselves. The newest two builds are kept in each `updates\`.
+4. **Installing.** With no session running, the app installs the build over the installed copy and restarts. A build without a matching hash from GitHub is never installed.
+
+The GitHub repository to check is set in `src\worldtorch\updater.py` (`GITHUB_REPOSITORY`); until it's set, the check is skipped. Each release needs an asset named `WorldTorch.exe` and a tag that is the version (for example `v0.2.0`).
+
+## Conflict backups
+
+A player whose session looked stopped (no heartbeat for 3 minutes) can be taken over while their game is in fact still saving or putting back. Before writing the world back, the launcher checks the claims once, then again right before the shared `save\` is touched. If another player holds the world by then, `save\` is left alone: the late player's copy is saved aside in the world folder's `conflicts\<time>-<player ID>\` (`files\` holds the world's files, `conflict.json` says whose they are, which save they started from and who took the world), their claim is released, and they're told where the copy is. Their files also stay in their game's save folder. Conflict backups are never pruned. The group decides whether to use one, which is a manual job: whoever has the world copies it into their game's save folder while they play, then the folder can be deleted by hand.
+
+## Recovery commands
+
+These don't appear in `--help`, and the window won't offer them. Tell the group they exist when you set it up.
+
+### `release`: free the world while the game is still running
+
+```
+python -m worldtorch release "<shared folder>\MyWorld"
+```
+
+The launcher normally frees the world by itself when you leave the shared world for another one. If it doesn't (for example after a game update changes its log), run this while `play` is still running on the same PC. It puts the world back and frees it, and the game keeps running.
+
+### `force-take-over`: override a failed put-back
+
+```
+python -m worldtorch force-take-over "<shared folder>\MyWorld" [--no-game]
+```
+
+When a player's put-back fails, the world stays blocked until they fix it and run `upload`, because their PC holds the newest world. Nobody else can take it over the normal way. Use this only when that player can't fix it: say their PC is broken, or they're away and the group wants to keep playing.
+
+- **Anyone can run it.** There's no admin role and no waiting period.
+- **It asks you to type the world's name** to confirm. Anything else changes nothing.
+- **It keeps the stuck player's last copies** in the shared folder's `kept_backups\<time>-<player ID>\`: their latest snapshot from play (if they had one) and the save version their claim recorded. These are never pruned; delete them by hand once they're no longer needed.
+- **It logs who did it** in `overrides\<player ID>.json` in the shared folder. `status` shows the latest overrides to everyone.
+- It then runs a normal session: copy in, play, put back. `--no-game` holds the world without launching the game.
+
+The stuck player's newest progress isn't lost, but it won't be in the shared world. It stays on their PC, and the launcher backs it up locally (in AppData) the next time they play and copy the world in. Merging it back in is a manual job.
