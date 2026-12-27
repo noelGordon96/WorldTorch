@@ -30,6 +30,11 @@ as the asset's digest). If that version is newer than this one:
 4. The verified build replaces the installed exe (installation.py) and the
    app restarts.
 
+Steps 1 to 4 run without asking when the config's silent_update setting is
+true (the default). When it's false, the player is asked after step 0,
+before anything is downloaded; no leaves them on their version until the
+next start, and nothing is downloaded or copied into any group's folder.
+
 Nothing is installed without a hash from GitHub that matches the build.
 """
 
@@ -333,8 +338,9 @@ def find_older_version_sessions(shared_roots, release_version, own_player_id, wa
 
 
 def install_update(build_file, release):
-    """Replace the installed exe with the verified build. Returns the
-    installed exe's path; start it and exit to finish the update."""
+    """Replace the installed exe with the verified build, and record its
+    version next to it. Returns the installed exe's path; start it and exit
+    to finish the update."""
     if not installation.is_installed_copy():
         raise UpdateError("Only the installed app can update itself.")
     target = installation.installed_executable()
@@ -351,6 +357,7 @@ def install_update(build_file, release):
     except OSError:
         os.replace(previous, target)  # put the running version back
         raise
+    installation.record_installed_version(release.version)
     return target
 
 

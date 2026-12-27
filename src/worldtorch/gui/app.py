@@ -1,4 +1,5 @@
-"""Starts the app: installs it on this PC if needed, runs first-run setup
+"""Starts the app: installs it on this PC if needed (or starts the installed
+copy, if it's the same version or newer), runs first-run setup
 (the player's name, then creating a group or adding one a friend shared),
 asks about any group whose folder is missing (find it, remove it from this
 PC, or not now; never dropped without asking), then shows the main window
@@ -40,12 +41,22 @@ def parse_arguments(argv):
 
 
 def install_if_needed(argv):
-    """The packaged exe, run from outside its install folder: copy it there,
-    add a Start menu shortcut and start that copy. True if it did (this
-    process should then exit)."""
+    """The packaged exe, run from outside its install folder. If the
+    installed copy is the same version or newer, start it instead (never
+    downgrade it). Otherwise (no installed copy, or this exe is newer) copy
+    this exe there, add a Start menu shortcut and start that copy. True if
+    it started the installed copy (this process should then exit)."""
     installation.remove_previous_executable()
     if not installation.needs_install():
         return False
+    if not installation.should_replace_installed_copy():
+        try:
+            installation.launch(installation.installed_executable(), argv)
+        except OSError as error:
+            QMessageBox.warning(None, APPLICATION_NAME, f"Couldn't start the installed app ({error}). It runs "
+                                "from here this time.")
+            return False
+        return True
     try:
         installed = installation.install_running_copy()
     except OSError as error:

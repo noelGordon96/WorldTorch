@@ -12,6 +12,13 @@ is one setting per game, not per world:
 keyed by the game profile's file name. A game with no setting uses its
 profile's usual folder if that exists (game_save_folder).
 
+    "silent_update": true
+installs updates at startup without asking (the default, also when it's
+missing); false asks the player before each update is downloaded
+(silent_update). It's
+written into the config, as true, the first time the config is saved
+without it, so the player can find it.
+
 It never goes in the shared folder: a synced config would make every player
 the same player. Earlier builds kept the identity alone in identity.json;
 that file is still read when there's no config.json yet, and its values are
@@ -29,6 +36,7 @@ from .json_files import read_json, write_json_atomically
 CONFIG_FORMAT_VERSION = 1
 CONFIG_FILE_NAME = "config.json"
 LEGACY_IDENTITY_FILE_NAME = "identity.json"
+SILENT_UPDATE_KEY = "silent_update"
 
 # Set this to keep a separate config, e.g. to act as a second player when
 # testing on one PC.
@@ -79,6 +87,7 @@ def write_config(**values):
     """Change some of the config's values, keeping the rest."""
     data = read_config()
     data.update(values)
+    data.setdefault(SILENT_UPDATE_KEY, True)  # written out so the player can find and change it
     data["format_version"] = CONFIG_FORMAT_VERSION
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -212,3 +221,13 @@ def set_game_save_folder(profile_name, folder):
     folders = dict(read_config().get("game_save_folders") or {})
     folders[profile_name] = str(folder)
     write_config(game_save_folders=folders)
+
+
+def silent_update():
+    """Whether updates install at startup without asking (true, the
+    default) or the player is asked first (false). Only an explicit false
+    (JSON false, or the text "false", "no", "off" or "0") turns it off."""
+    value = read_config().get(SILENT_UPDATE_KEY, True)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "no", "off", "0")
+    return value is not False and value != 0

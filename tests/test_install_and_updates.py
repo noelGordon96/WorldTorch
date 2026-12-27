@@ -406,6 +406,7 @@ class UpdaterTests(unittest.TestCase):
             self.assertEqual(updater.install_update(new_build, self.release), installed)
             self.assertEqual(installed.read_bytes(), self.build)
             self.assertEqual(installation.previous_executable().read_bytes(), b"old build")
+            self.assertEqual(installation.installed_version(), self.release.version)  # recorded for the next check
         with mock.patch.object(installation, "is_installed_copy", return_value=False):
             with self.assertRaises(updater.UpdateError):
                 updater.install_update(new_build, self.release)
@@ -517,6 +518,53 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(installation.installed_executable().name, "WorldTorch.exe")
         self.assertEqual(installation.installed_executable().parent.name, "WorldTorch")
         self.assertEqual(updater.RELEASE_ASSET_NAME, "WorldTorch.exe")  # the release file the updater looks for
+
+    def test_only_replaces_the_installed_copy_when_there_is_none_or_it_is_older(self):
+        with tempfile.TemporaryDirectory() as folder:
+            installed = Path(folder) / "WorldTorch.exe"
+            with mock.patch.object(installation, "installed_executable", return_value=installed):
+                self.assertTrue(installation.should_replace_installed_copy("1.2.0"))  # nothing installed
+                installed.write_bytes(b"build")
+                self.assertIsNone(installation.installed_version())
+                self.assertTrue(installation.should_replace_installed_copy("1.2.0"))  # its version isn't known
+                installation.record_installed_version("1.2.0")
+                self.assertEqual(installation.installed_version(), "1.2.0")
+                self.assertFalse(installation.should_replace_installed_copy("1.2.0"))  # the same version
+                self.assertFalse(installation.should_replace_installed_copy("1.1.0"))  # never downgraded
+                self.assertTrue(installation.should_replace_installed_copy("1.3.0"))  # newer
+                installation.record_installed_version("not a version")
+                self.assertTrue(installation.should_replace_installed_copy("1.2.0"))
+
+    def test_installing_the_running_copy_records_its_version(self):
+        with tempfile.TemporaryDirectory() as folder:
+            running = Path(folder) / "Downloads" / "WorldTorch.exe"
+            running.parent.mkdir()
+            running.write_bytes(b"build")
+            installed = Path(folder) / "Programs" / "WorldTorch" / "WorldTorch.exe"
+            with mock.patch.object(installation, "running_executable", return_value=running), \
+                    mock.patch.object(installation, "installed_executable", return_value=installed):
+                self.assertEqual(installation.install_running_copy(), installed)
+                self.assertEqual(installation.installed_version(), installation.__version__)
+                self.assertFalse(installation.should_replace_installed_copy())  # run again: starts that copy
+
+
+class SilentUpdateSettingTests(TemporaryHomeTestCase):
+    def test_silent_update_is_on_by_default_and_written_into_the_config(self):
+        self.assertTrue(app_config.silent_update())  # no config yet
+        app_config.add_group("Shared", self.root / "Shared")
+        data = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        self.assertIs(data["silent_update"], True)  # there for the player to find and change
+        self.assertTrue(app_config.silent_update())
+
+    def test_only_an_explicit_false_turns_it_off_and_it_is_kept(self):
+        for value, expected in ((False, False), ("false", False), ("No", False), ("off", False), ("0", False),
+                                (0, False), (True, True), ("true", True), (None, True), ("yes", True)):
+            with self.subTest(value=value):
+                app_config.write_config(silent_update=value)
+                self.assertIs(app_config.silent_update(), expected)
+        app_config.write_config(silent_update=False)
+        app_config.add_group("Shared", self.root / "Shared")  # other changes keep the player's choice
+        self.assertFalse(app_config.silent_update())
 
 
 if __name__ == "__main__":

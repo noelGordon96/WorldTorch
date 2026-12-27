@@ -30,6 +30,8 @@ after watching their claim not change for the stale time. At startup the
 app checks GitHub for a new build (updater.py). Unless a friend in any
 group is playing on an older version, it gets the build, copies it into
 every group's folder and, with no session running, installs it and restarts.
+That's without asking, unless the silent_update setting is false: then the
+player is asked first, and no means nothing is downloaded or copied.
 """
 
 import os
@@ -44,7 +46,9 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__, installation, updater
-from ..app_config import SharedGroup, add_group, game_save_folder, move_group_folder, remove_group, rename_group
+from ..app_config import (
+    SharedGroup, add_group, game_save_folder, move_group_folder, remove_group, rename_group, silent_update,
+)
 from ..claims import STALE_AFTER_SECONDS
 from ..game import find_game_processes, launch_game
 from ..identity import rename_player
@@ -1186,35 +1190,32 @@ class MainWindow(QMainWindow):
     def check_for_updates(self):
         """Ask GitHub for a newer build off the window's thread. Hold it back
         while a friend in any group plays on an older version (watching their
-        claims for up to the stale time). Otherwise get a verified copy (from
-        any group's folder if a friend already fetched it), copy it into every
-        group's folder, then install it and restart if no session is running."""
+        claims for up to the stale time). Otherwise, if silent_update is true
+        (the default) or the player says yes (_update_wanted), get a verified
+        copy (from any group's folder if a friend already fetched it), copy it
+        into every group's folder, then install it and restart if no session
+        is running. If the player says no, nothing is downloaded or copied."""
         if not updater.is_configured():
             self.log("Update check skipped: no GitHub repository is set for updates yet.")
             return
         shared_roots = [group.path for group in self.groups or [] if group.path.is_dir()]
-        group_names = {str(group.path).lower(): group.name for group in self.groups or []}
-        player_name, player_id = self.identity.player_name, self.identity.player_id
+        player_id = self.identity.player_id
 
         def work():
             release = updater.fetch_latest_release()
             if not updater.is_newer(release.version, __version__):
-                return release, None, []
+                return release, False, []
             held_back_by = updater.find_older_version_sessions(shared_roots, release.version, player_id,
                                                                should_stop=lambda: self._closing)
-            if held_back_by:
-                return release, None, held_back_by
-            build, not_copied = updater.prepare_update_for_groups(release, player_name, shared_roots)
-            for root in not_copied:
-                self.reporter(f"Couldn't copy version {release.version} into the group "
-                              f"\"{group_names.get(str(root).lower(), root.name)}\"; its players download it "
-                              "themselves.")
-            return release, build, []
+            return release, True, held_back_by
 
-        self.tasks.run(work, self._update_ready, lambda error: self.log(f"Update check: {error}"))
+        self.tasks.run(work, self._update_checked, lambda error: self.log(f"Update check: {error}"))
 
-    def _update_ready(self, outcome):
-        release, build, held_back_by = outcome
+    def _update_checked(self, outcome):
+        release, newer, held_back_by = outcome
+        if not newer:
+            self.log(f"Up to date (version {__version__}).")
+            return
         if held_back_by:
             group_names = {str(group.path).lower(): group.name for group in self.groups or []}
             playing = "; ".join(
@@ -1223,14 +1224,73 @@ class MainWindow(QMainWindow):
             self.log(f"Version {release.version} is available, but held back: a friend is playing on an older "
                      f"version ({playing}). It's tried again the next time you open the launcher.")
             return
-        if build is None:
-            self.log(f"Up to date (version {__version__}).")
-            return
+        if self._update_wanted(release):
+            self._download_update(release)
+
+    def _update_wanted(self, release):
+        """Whether to get the release: always when silent_update is true;
+        otherwise only if the player says yes (ask_to_update). They aren't
+        asked while a world is busy, or when running from source (nothing
+        would be installed); the update then waits for the next start."""
+        try:
+            silent = silent_update()
+        except (OSError, ValueError) as error:
+            self.log(f"Couldn't read the silent_update setting ({error}), so you're asked.")
+            silent = False
+        if silent:
+            return True
+        if not installation.is_installed_copy():
+            self.log(f"Version {release.version} is available (running from source, so it isn't asked about or "
+                     "downloaded).")
+            return False
+        if self.phase != IDLE or self.tasks_busy_with_world():
+            self.log(f"Version {release.version} is available. You're asked about it the next time you open the "
+                     "launcher.")
+            return False
+        if not self.ask_to_update(release):
+            self.log(f"Staying on version {__version__} for now; version {release.version} wasn't downloaded. "
+                     "You're asked again the next time you open the launcher.")
+            return False
+        return True
+
+    def _download_update(self, release):
+        """Get a verified copy of the release's build and copy it into every
+        group's folder (off the window's thread), then install it (_update_ready)."""
+        shared_roots = [group.path for group in self.groups or [] if group.path.is_dir()]
+        group_names = {str(group.path).lower(): group.name for group in self.groups or []}
+        player_name = self.identity.player_name
+
+        def work():
+            build, not_copied = updater.prepare_update_for_groups(release, player_name, shared_roots)
+            for root in not_copied:
+                self.reporter(f"Couldn't copy version {release.version} into the group "
+                              f"\"{group_names.get(str(root).lower(), root.name)}\"; its players download it "
+                              "themselves.")
+            return release, build
+
+        self.tasks.run(work, self._update_ready, lambda error: self.log(f"Update check: {error}"))
+
+    def ask_to_update(self, release):
+        """Asked before downloading an update when silent_update is false.
+        True if the player wants to update now."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Update")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"Version {release.version} is available. Update now?")
+        box.setInformativeText(f"You have version {__version__}. If you say no, you stay on it, and you're asked "
+                               "again the next time you open the launcher.")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.Yes)
+        box.setEscapeButton(QMessageBox.StandardButton.No)
+        return box.exec() == QMessageBox.StandardButton.Yes
+
+    def _update_ready(self, outcome):
+        release, build = outcome
         if not installation.is_installed_copy():
             self.log(f"Version {release.version} is available (running from source, so it isn't installed).")
             return
         if self.phase != IDLE or self.tasks_busy_with_world():
-            self.log(f"Version {release.version} is ready. It installs the next time you open the launcher.")
+            self.log(f"Version {release.version} is ready. It's tried again the next time you open the launcher.")
             return
         try:
             installed = updater.install_update(build, release)

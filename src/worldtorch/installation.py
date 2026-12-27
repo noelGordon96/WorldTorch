@@ -4,8 +4,14 @@ folder.
 The app ships as one packaged exe. Run from anywhere else (Downloads, a USB
 stick, the shared folder), it copies itself to
 %LOCALAPPDATA%\\Programs\\WorldTorch and starts that copy, which adds a
-Start menu shortcut. The updater (updater.py) replaces this installed copy.
-Running from source, nothing is installed.
+Start menu shortcut. That's done only when there's no installed copy yet,
+or the running exe is a newer version than it. If the installed copy is the
+same version or newer, the running exe just starts it, so a downloaded exe
+kept and run like a portable program never downgrades the app
+(should_replace_installed_copy). The updater (updater.py) replaces this
+installed copy. The installed copy's version is recorded next to it
+(installed_version.json) whenever it's installed or updated. Running from
+source, nothing is installed.
 """
 
 import os
@@ -15,8 +21,13 @@ import sys
 import uuid
 from pathlib import Path
 
+from . import __version__
+from .json_files import read_json, write_json_atomically
+
 INSTALL_FOLDER_NAME = "WorldTorch"
 INSTALLED_EXECUTABLE_NAME = "WorldTorch.exe"
+INSTALLED_VERSION_FILE_NAME = "installed_version.json"
+INSTALLED_VERSION_FORMAT_VERSION = 1
 
 
 def is_packaged():
@@ -58,9 +69,58 @@ def needs_install():
     return is_packaged() and not is_installed_copy()
 
 
+def installed_version_path():
+    return installed_executable().with_name(INSTALLED_VERSION_FILE_NAME)
+
+
+def installed_version():
+    """The installed copy's version, as recorded when it was installed or
+    updated. None if there's no installed copy, or its version wasn't
+    recorded or can't be read."""
+    if not installed_executable().is_file():
+        return None
+    try:
+        version = read_json(installed_version_path()).get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return version.strip() if isinstance(version, str) and version.strip() else None
+
+
+def record_installed_version(version):
+    """Record the installed copy's version next to it. A failure is ignored:
+    the exe is already in place, and a missing record only means the next
+    exe run from elsewhere installs itself."""
+    try:
+        write_json_atomically(installed_version_path(), {
+            "format_version": INSTALLED_VERSION_FORMAT_VERSION,
+            "version": version,
+        })
+    except OSError:
+        pass
+
+
+def should_replace_installed_copy(running_version=__version__):
+    """Whether the running exe (of running_version), run from outside its
+    install folder, should install itself: only when there's no installed
+    copy, or it's older than running_version. An installed copy whose
+    version isn't known (not recorded, or not a version number) can't be
+    shown to be the same or newer, so it's replaced."""
+    if not installed_executable().is_file():
+        return True
+    installed = installed_version()
+    if installed is None:
+        return True
+    from .updater import UpdateError, version_key  # imported here: updater needs this module
+    try:
+        return version_key(running_version) > version_key(installed)
+    except UpdateError:
+        return True
+
+
 def install_running_copy():
     """Copy the running exe to the install folder (written to a temporary
-    name, then renamed into place). Returns the installed exe's path."""
+    name, then renamed into place), and record its version. Returns the
+    installed exe's path."""
     running = running_executable()
     if running is None:
         raise RuntimeError("Only the packaged exe can be installed.")
@@ -75,6 +135,7 @@ def install_running_copy():
         os.replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
+    record_installed_version(__version__)
     return target
 
 

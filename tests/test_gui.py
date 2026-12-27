@@ -294,12 +294,86 @@ class AddWorldTests(LocalSetupTestCase):
 
 
 @unittest.skipIf(QApplication is None, "PySide6 isn't installed")
+class InstallIfNeededTests(unittest.TestCase):
+    """The packaged exe run from outside its install folder (installation is mocked)."""
+
+    def run_install_if_needed(self, replace):
+        from worldtorch.gui import app
+        installed = Path("C:/Programs/WorldTorch/WorldTorch.exe")
+        with mock.patch.object(app.installation, "remove_previous_executable"), \
+                mock.patch.object(app.installation, "needs_install", return_value=True), \
+                mock.patch.object(app.installation, "should_replace_installed_copy", return_value=replace), \
+                mock.patch.object(app.installation, "installed_executable", return_value=installed), \
+                mock.patch.object(app.installation, "install_running_copy", return_value=installed) as install, \
+                mock.patch.object(app, "create_start_menu_shortcut") as shortcut, \
+                mock.patch.object(app.installation, "launch") as launch:
+            self.assertTrue(app.install_if_needed(["--world-id", "abc"]))
+        launch.assert_called_once_with(installed, ["--world-id", "abc"])
+        return install, shortcut
+
+    def test_an_installed_copy_of_the_same_version_or_newer_is_started_not_replaced(self):
+        install, shortcut = self.run_install_if_needed(replace=False)
+        install.assert_not_called()
+        shortcut.assert_not_called()
+
+    def test_a_newer_exe_or_no_installed_copy_installs(self):
+        install, shortcut = self.run_install_if_needed(replace=True)
+        install.assert_called_once()
+        shortcut.assert_called_once()
+
+
+@unittest.skipIf(QApplication is None, "PySide6 isn't installed")
 class WindowSmokeTests(LocalSetupTestCase):
     @classmethod
     def setUpClass(cls):
         from worldtorch.gui.theme import apply_theme
         cls.application = QApplication.instance() or QApplication([])
         apply_theme(cls.application)
+
+    def test_updates_are_only_downloaded_without_asking_or_after_a_yes(self):
+        from worldtorch import updater
+        from worldtorch.app_config import write_config
+        from worldtorch.gui import main_window
+        window = main_window.MainWindow(self.noel, auto_refresh=False)
+        self.addCleanup(window.deleteLater)
+        release = updater.Release("9.9.0", "https://example.invalid/WorldTorch.exe", "0" * 64, 1)
+        build = self.root / "build.exe"
+
+        def update(answer=None):
+            """Run an update check that found the release (nothing holding it back) through to the end."""
+            with mock.patch.object(main_window.installation, "is_installed_copy", return_value=True), \
+                    mock.patch.object(main_window.installation, "launch"), \
+                    mock.patch.object(main_window.updater, "prepare_update_for_groups",
+                                      return_value=(build, [])) as download, \
+                    mock.patch.object(main_window.updater, "install_update", return_value=build) as install, \
+                    mock.patch.object(window, "ask_to_update", return_value=answer) as ask, \
+                    mock.patch.object(window.tasks, "run",
+                                      side_effect=lambda work, done, failed: done(work())), \
+                    mock.patch.object(window, "_shut_down"), \
+                    mock.patch.object(main_window.QApplication, "quit"):
+                window._update_checked((release, True, []))
+            return ask.called, download.called, install.called
+
+        self.assertEqual(update(), (False, True, True))  # silent by default: downloaded and installed, no question
+        write_config(silent_update=False)
+        self.assertEqual(update(answer=False), (True, False, False))  # no: nothing downloaded or shared
+        self.assertEqual(update(answer=True), (True, True, True))
+
+    def test_an_update_that_is_held_back_or_not_newer_is_not_asked_about_or_downloaded(self):
+        from worldtorch import updater
+        from worldtorch.app_config import write_config
+        from worldtorch.gui import main_window
+        window = main_window.MainWindow(self.noel, auto_refresh=False)
+        self.addCleanup(window.deleteLater)
+        release = updater.Release("9.9.0", "https://example.invalid/WorldTorch.exe", "0" * 64, 1)
+        playing = updater.OlderVersionSession(self.root, "Coast", "Chris", "0.0.1")
+        write_config(silent_update=False)
+        with mock.patch.object(window, "ask_to_update") as ask, \
+                mock.patch.object(window, "_download_update") as download:
+            window._update_checked((release, False, []))
+            window._update_checked((release, True, [playing]))
+        ask.assert_not_called()
+        download.assert_not_called()
 
     def test_window_shows_world_cards_and_actions(self):
         from worldtorch.gui.main_window import MainWindow
