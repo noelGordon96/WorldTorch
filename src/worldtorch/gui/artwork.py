@@ -2,8 +2,8 @@
 
 When Steam has cached the game's pictures on this PC (see game_install.py),
 a banner shows the game's own wide hero image, cropped to fit, with a light
-blue wash and the theme's orange glow over it. Otherwise it's drawn from
-scratch: a deep blue gradient tinted by the world's name (so each world
+teal wash and the theme's orange glow over it. Otherwise it's drawn from
+scratch: a deep teal gradient tinted by the world's name (so each world
 looks a little different but stays in the theme), soft light shapes, a warm
 orange glow, and the game's own icon, read from the game's exe on this PC,
 large and faded behind. When the exe can't be found, the game's first
@@ -70,8 +70,9 @@ def _seed(text):
 
 
 def tint_for(text):
-    """A blue-to-indigo colour picked from the text, the same every time."""
-    hue = 200 + _seed(text) % 60  # 200 (blue) to 259 (indigo)
+    """A teal colour picked from the text, the same every time: around the
+    app icon's teal (hue 185), from a greener teal to a bluer one."""
+    hue = 172 + _seed(text) % 26  # 172 (green-teal) to 197 (blue-teal)
     return QColor.fromHsv(hue, 170, 120)
 
 
@@ -195,5 +196,5 @@ def _paint_bottom_shade(painter, rectangle):
     """Darken the bottom so text on top stays readable."""
     shade = QLinearGradient(rectangle.topLeft(), rectangle.bottomLeft())
     shade.setColorAt(0.35, QColor(0, 0, 0, 0))
-    shade.setColorAt(1.0, QColor(5, 12, 28, 210))
+    shade.setColorAt(1.0, QColor(3, 28, 31, 210))  # dark teal, darker than the window's background
     painter.fillRect(rectangle, shade)

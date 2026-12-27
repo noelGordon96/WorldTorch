@@ -330,6 +330,28 @@ class WindowSmokeTests(LocalSetupTestCase):
         cls.application = QApplication.instance() or QApplication([])
         apply_theme(cls.application)
 
+    def test_drawn_banners_are_tinted_teal_and_the_same_every_time(self):
+        from worldtorch.gui.artwork import tint_for
+        names = [f"World {number}" for number in range(200)]
+        hues = {tint_for(name).hsvHue() for name in names}
+        self.assertTrue(all(172 <= hue <= 197 for hue in hues), sorted(hues))  # teal, never blue or indigo
+        self.assertGreater(len(hues), 10)  # worlds still look a little different
+        self.assertEqual(tint_for("Coast").name(), tint_for("Coast").name())
+
+    def test_the_app_icon_is_the_window_and_tray_icon_at_every_size(self):
+        from worldtorch.gui import theme
+        from worldtorch.gui.main_window import MainWindow
+        self.assertTrue(theme.app_icon_path().is_file())
+        theme.apply_theme(self.application)
+        icon = self.application.windowIcon()
+        self.assertFalse(icon.isNull())
+        sizes = {size.width() for size in icon.availableSizes()}
+        self.assertTrue({16, 32, 48, 256} <= sizes, sizes)
+        window = MainWindow(self.noel, auto_refresh=False)
+        self.addCleanup(window.deleteLater)
+        if window.tray is not None:
+            self.assertEqual({size.width() for size in window.tray.icon().availableSizes()}, sizes)
+
     def test_updates_are_only_downloaded_without_asking_or_after_a_yes(self):
         from worldtorch import updater
         from worldtorch.app_config import write_config

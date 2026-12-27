@@ -1,22 +1,30 @@
-"""The launcher's look: a deep blue theme with orange accents, a dark wood
-brown on card borders, and green only on status indicators (ready, online).
+"""The launcher's look: a deep teal theme, a little darker than the app
+icon's teal (true teal #0E7C86 fading to deep teal #0B5F68), with orange
+accents, a dark wood brown on card borders, and green only on status
+indicators (ready, online).
 
 Colours are named here once and used by the stylesheet and by the widgets
 that paint themselves (cards and banners). apply_theme sets the Fusion
 style, a matching palette (for dialogs and anything the stylesheet doesn't
-reach) and the stylesheet on the whole application.
+reach), the stylesheet and the app's icon (assets/WorldTorch.ico, for every
+window's title bar and taskbar button) on the whole application.
 """
 
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
+import sys
+from pathlib import Path
 
-BACKGROUND = "#0a1630"       # the window
-SURFACE = "#0f2147"          # panels
-SURFACE_RAISED = "#16305f"   # cards, inputs
-SURFACE_HOVER = "#1c3a72"
-BORDER = "#24457f"
-TEXT = "#e9effc"
-TEXT_MUTED = "#8ea3c9"
-TEXT_FAINT = "#5f76a0"
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPalette
+
+APP_ICON_FILE_NAME = "WorldTorch.ico"
+
+BACKGROUND = "#07393f"       # the window
+SURFACE = "#0a454c"          # panels
+SURFACE_RAISED = "#0d525a"   # cards, inputs: just darker than the icon's deep teal
+SURFACE_HOVER = "#11606a"
+BORDER = "#1a727c"
+TEXT = "#e8f6f6"
+TEXT_MUTED = "#8fbcbf"
+TEXT_FAINT = "#5e8f93"
 ACCENT = "#ff8a1f"           # orange: the main action, selection, focus
 ACCENT_HOVER = "#ffa24d"
 ACCENT_PRESSED = "#e07000"
@@ -305,7 +313,26 @@ def _palette():
     return palette
 
 
+def app_icon_path():
+    """The app's icon file. In a packaged exe it's bundled under
+    sys._MEIPASS; running from source, assets/ sits at the repo root,
+    beside src/."""
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    root = Path(bundle_root) if bundle_root else Path(__file__).resolve().parents[3]
+    return root / "assets" / APP_ICON_FILE_NAME
+
+
+def app_icon():
+    """The app's icon, with every size in the .ico. A null QIcon if the file
+    is missing."""
+    path = app_icon_path()
+    return QIcon(str(path)) if path.is_file() else QIcon()
+
+
 def apply_theme(application):
     application.setStyle("Fusion")
     application.setPalette(_palette())
     application.setStyleSheet(_stylesheet())
+    icon = app_icon()
+    if not icon.isNull():
+        application.setWindowIcon(icon)  # every window's title bar and taskbar button

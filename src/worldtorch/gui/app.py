@@ -40,6 +40,23 @@ def parse_arguments(argv):
     return parser.parse_args(argv)
 
 
+TASKBAR_APP_ID = "WorldTorch.Launcher"
+
+
+def set_taskbar_identity():
+    """Running from source, Windows groups the window under pythonw.exe and
+    shows Python's icon on the taskbar; an app ID of its own makes the
+    taskbar show the window's icon (the app's). The packaged exe already
+    carries the icon, so it keeps Windows' default (matching its shortcuts)."""
+    if installation.is_packaged():
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(TASKBAR_APP_ID)
+    except (AttributeError, OSError):
+        pass  # not Windows, or the call failed: only the taskbar icon is affected
+
+
 def install_if_needed(argv):
     """The packaged exe, run from outside its install folder. If the
     installed copy is the same version or newer, start it instead (never
@@ -186,6 +203,7 @@ def choose_groups(ask_missing=ask_about_missing_group):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     arguments = parse_arguments(argv)
+    set_taskbar_identity()  # before any window is shown
     application = QApplication.instance() or QApplication([sys.argv[0]])
     application.setApplicationName(APPLICATION_NAME)
     application.setApplicationVersion(__version__)

@@ -149,7 +149,7 @@ def describe_heartbeat_problems(report):
 
 
 def blank_tray_icon():
-    """A plain placeholder for the tray until the app has its own icon: a
+    """A plain placeholder for the tray if the app's icon file is missing: a
     blank rounded tile in the theme's colours (a fully clear icon couldn't be
     seen or clicked)."""
     pixmap = QPixmap(32, 32)
@@ -279,7 +279,8 @@ class MainWindow(QMainWindow):
         self.tray = None
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
-        self.tray = QSystemTrayIcon(blank_tray_icon(), self)
+        icon = theme.app_icon()
+        self.tray = QSystemTrayIcon(blank_tray_icon() if icon.isNull() else icon, self)
         self.tray.setToolTip(APPLICATION_NAME)
         menu = QMenu(self)
         menu.addAction("Show launcher", self.show_from_tray)
