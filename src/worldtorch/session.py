@@ -22,6 +22,11 @@ once, so other players are told the newest world is still on this PC. If
 that player can't fix it, another player can override it with a hidden
 command (force_take_over; see overrides.py).
 
+Every line a session reports also goes into the app log, tagged with the
+world, and this player's log in the group folder. While holding the world,
+the session notes what happens to it (taken, copied in, game started and
+closed, put back, released, a failure) in the world's log (activity_log.py).
+
 If another player took the world before it's put back (they took over a
 session that looked stopped), the lock is checked again right before
 writing, and this player's copy is saved aside as a conflict backup in the
@@ -31,6 +36,7 @@ world's conflicts/ folder instead of overwriting the live world.
 import time
 from dataclasses import dataclass
 
+from .activity_log import WorldReport, log_world_event
 from .claims import is_superseded
 from .game import find_game_processes, launch_game, wait_for_game_exit, wait_for_game_start
 from .game_log import WORLD_CLOSED, GameLogWatcher
@@ -66,7 +72,7 @@ class PlaySession:
         self.provider = provider
         self.profile = profile
         self.save_folder = save_folder
-        self.report = report
+        self.report = WorldReport(world, identity, report)  # also into the app log and player log
         self.session_timings = session_timings
         self.lock_timings = lock_timings
         self.save_timings = save_timings
@@ -79,6 +85,11 @@ class PlaySession:
         self._last_snapshot = None
         self._last_snapshot_attempt = None
         self._shared_world_open = False  # the game's log showed the shared world loaded, not yet closed
+
+    def _world_event(self, text):
+        """Note what happened to the world in its world log (see activity_log.py), only while holding it."""
+        if self.lock is not None:
+            log_world_event(self.world, self.identity, text)
 
     def _check_game_not_running(self):
         if find_game_processes(self.profile.process_name):
@@ -154,11 +165,20 @@ class PlaySession:
         if not result.acquired:
             return result
         self.lock = result.lock
+        if take_over:
+            stuck = [claim for claim in take_over if claim.put_back_failed]
+            names = ", ".join(claim.player_name for claim in take_over)
+            self._world_event(f"Overrode {names}'s failed put-back and took the world." if stuck
+                              else f"Took the world over from {names} (their session had stopped).")
+        else:
+            self._world_event("Took the world back to finish an unclosed session." if resume_own
+                              else "Took the world.")
         if after_acquired is not None:
             after_acquired()
         try:
             self._bring_save_in(resume_own, restore_snapshot_from)
-        except Exception:
+        except Exception as error:
+            self._world_event(f"Couldn't bring the world in, so it was released: {error}")
             self.lock.release()
             self.lock = None
             raise
@@ -207,6 +227,7 @@ class PlaySession:
             # The unclosed session had the latest save, so this PC's files hold
             # its progress. Copying in would throw that away.
             self.report("Resuming: keeping the world files on this PC, which hold your last session's progress.")
+            self._world_event("Kept the world files on their PC, which hold their unclosed session's progress.")
             self.current_manifest = latest
             return
         if restore_snapshot_from is not None:
@@ -217,6 +238,8 @@ class PlaySession:
                                       self.save_timings, self._sleep, self._clock)
             self.report(f"Restored {restore_snapshot_from.player_name}'s last snapshot "
                         f"({restore_snapshot_from.taken_at_local_clock}).")
+            self._world_event(f"Continued from {restore_snapshot_from.player_name}'s last snapshot "
+                              f"({restore_snapshot_from.taken_at_local_clock}).")
             if backup:
                 self.report(f"Your previous copy is backed up in {backup}")
             self.current_manifest = latest
@@ -224,6 +247,7 @@ class PlaySession:
             copied = copy_in(self.world, self.profile, self.provider, self.save_folder, latest,
                              self.save_timings, self._sleep, self._clock)
             self.report(copied.message)
+            self._world_event(copied.message)
             if copied.local_backup_folder:
                 self.report(f"Your previous copy is backed up in {copied.local_backup_folder}")
             self.current_manifest = copied.manifest
@@ -249,6 +273,7 @@ class PlaySession:
             if snapshot is not None:
                 self._last_snapshot = snapshot
                 self.report("Took a snapshot of the world.")
+                self._world_event("Took a snapshot of the world.")
         return report
 
     def _take_release_request(self):
@@ -266,6 +291,7 @@ class PlaySession:
         """Put the shared world back and release it, leaving the game running.
         short_reason (one sentence) goes in released_during_play_reason."""
         self.report(f"{reason} Putting the shared world back and releasing it; the game keeps running.")
+        self._world_event(f"{reason} Putting the world back while the game keeps running.")
         result = self.finish()
         self.released_during_play = result
         self.released_during_play_reason = short_reason
@@ -295,6 +321,7 @@ class PlaySession:
                     self.report(f"You left the shared world \"{self.world.game_world_name}\". You still have it, "
                                 f"and other players are told when you left. Rejoin it, or close {game} to put "
                                 "it back.")
+                    self._world_event("Left the world in the game, keeping it.")
                 continue
             name = event.world_name
             if name.casefold() == self.world.game_world_name.casefold():
@@ -302,8 +329,10 @@ class PlaySession:
                 if self.lock.claim.left_world:
                     self.lock.record_back_in_world()
                     self.report(f"Back in the shared world \"{name}\".")
+                    self._world_event("Back in the world in the game.")
                 else:
                     self.report(f"{game} loaded the shared world \"{name}\".")
+                    self._world_event(f"{game} loaded the world.")
             else:
                 return self._release_while_running(f"{game} loaded a different world (\"{name}\").",
                                                    f"{game} loaded a different world.")
@@ -335,11 +364,14 @@ class PlaySession:
         while not wait_for_game_start(self.profile, self.session_timings.game_start_timeout_seconds,
                                       self._sleep, self._clock):
             if keep_waiting_for_game is None or not keep_waiting_for_game():
+                self._world_event(f"{self.profile.display_name} didn't start within "
+                                  f"{self.session_timings.game_start_timeout_seconds:.0f} seconds.")
                 raise SessionError(f"{self.profile.display_name} didn't start within "
                                    f"{self.session_timings.game_start_timeout_seconds:.0f} seconds.")
             self.report(f"Still waiting for {self.profile.display_name} to start...")
         if on_game_started is not None:
             on_game_started()
+        self._world_event(f"{self.profile.display_name} started.")
         self.report(f"{self.profile.display_name} is running. The world is put back when it exits"
                     + (" or another world loads." if log_watcher is not None else "."))
 
@@ -360,6 +392,7 @@ class PlaySession:
         if not wait_for_game_exit(self.profile, while_running, interval, self._sleep):
             return False
         self.report(f"{self.profile.display_name} has exited.")
+        self._world_event(f"{self.profile.display_name} closed.")
         return True
 
     def wait_for_game_to_close(self):
@@ -411,12 +444,14 @@ class PlaySession:
                 message += (f" \"{self.world.game_world_name}\" looks like a Steam cloud world: move it to local "
                             f"in {self.profile.display_name}, then run upload.")
             self.lock.record_put_back_failure(message)
+            self._world_event(f"Putting the world back failed, so they still have it: {message}")
             self.lock = None
             raise SaveError(message + " Other players are told the newest world is still on this PC. "
                             "Once it's fixed, run upload.") from error
         if result.changed:
             self.lock.record_save_manifest(result.manifest)
             self.current_manifest = result.manifest
+        self._world_event(f"{result.message} Released the world.")  # while still holding it
         released = self.lock.release()
         self.lock = None
         if not released:
@@ -437,6 +472,8 @@ class PlaySession:
 
     def _release_world_never_created(self):
         """Release the claim of a session whose world was never created."""
+        self._world_event(f"\"{self.world.game_world_name}\" was never created in {self.profile.display_name}, "
+                          "so there was nothing to put back. Released the world.")
         released = self.lock.release()
         self.lock = None
         if not released:
@@ -526,7 +563,9 @@ class PlaySession:
         if not result.acquired:
             raise SessionError(result.message)
         self.lock = result.lock
+        self._world_event("Took the world to import their own copy of it as its first save.")
         if latest_save_manifest(self.world.read_claims().claims) is not None:
+            self._world_event("Another player put a save in first, so nothing was imported. Released the world.")
             self.lock.release()
             self.lock = None
             raise SessionError("Another player put a save into the world just now, so nothing was imported.")

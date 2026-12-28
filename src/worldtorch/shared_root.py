@@ -8,6 +8,8 @@ groups, each with its own shared root, and each group sees only its own.
             <World>/               one folder per shared world (see world.py)
         updates/                   new builds of the app, copied in by the first
                                    player to download one (see updater.py)
+        player_logs/               per player: <player ID>.log, their log lines for the
+                                   group's worlds, written only by them (see activity_log.py)
 
 A shared root made before the app was called WorldTorch is marked by
 offline_game_server.json instead. It's still recognised, and its marker is

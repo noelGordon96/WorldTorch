@@ -217,13 +217,13 @@ class WorldStatusTests(LocalSetupTestCase):
         self.write_claim(self.chris)
         status = self.read(now=0)
         self.assertIs(status.state, self.world_status.WorldState.HELD_BY_OTHER)
-        self.assertEqual(status.actions[0], self.world_status.JOIN_HOST)
+        self.assertEqual(status.actions, (self.world_status.JOIN_HOST,))  # no maintenance while someone has it
         self.assertEqual(status.host_names, ("Chris",))
         self.write_claim(self.chris, heartbeat_count=1)  # still heartbeating
         self.assertIs(self.read(now=200).state, self.world_status.WorldState.HELD_BY_OTHER)
         status = self.read(now=400)  # unchanged for 200 s: stopped
         self.assertIs(status.state, self.world_status.WorldState.STOPPED)
-        self.assertEqual(status.actions[0], self.world_status.TAKE_OVER)
+        self.assertEqual(status.actions, (self.world_status.TAKE_OVER,))
         self.assertEqual([claim.player_name for claim in status.stopped_claims], ["Chris"])
 
     def test_own_unclosed_session_offers_resume_and_put_back(self):
@@ -623,6 +623,7 @@ class WindowSmokeTests(LocalSetupTestCase):
         status.world.world_name = "Coast"
         status.world.storage_provider = "onedrive"
         status.world.save_folder = self.root / "save"
+        status.world.folder = self.root / "Valheim" / "Coast"
         for upload_confirmed in (True, False):
             result = PutBackResult(SaveManifest(1, ()), True, None, upload_confirmed,
                                    "Put the world back (today at 21:40).")

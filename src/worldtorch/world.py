@@ -13,8 +13,9 @@ Layout of a world folder (inside the shared cloud folder):
         overrides/      per player: <player ID>.json, a log of their forced overrides
         conflicts/      copies a player saved aside because someone else took the
                         world before they could put it back; never pruned
+        world.log       what happened to the world, player by player (see activity_log.py)
 
-Only the player holding the world writes save/, backups/ and kept_backups/.
+Only the player holding the world writes save/, backups/, kept_backups/ and world.log.
 Each player writes only their own snapshots/ folder and override log, and
 only their own folders in conflicts/ (named with their player ID).
 """

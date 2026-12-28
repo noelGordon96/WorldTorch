@@ -169,6 +169,8 @@ class WorldStatusReader:
                                 and claim.is_active), None)
         status.own_maintenance = own_maintenance is not None
         maintenance_action = CLEAR_MAINTENANCE if status.own_maintenance else SET_MAINTENANCE
+        # While someone holds the world, maintenance can't be set (lock.set_maintenance), only cleared.
+        held_maintenance_actions = (CLEAR_MAINTENANCE,) if status.own_maintenance else ()
 
         problem = check_can_start_session(world, identity, provider)
         if problem is None:
@@ -200,7 +202,7 @@ class WorldStatusReader:
                 status.details = (f"{names}'s claim hasn't changed for over {minutes} minutes, so their game or "
                                   "PC probably crashed. You can take over: you get the latest save (or their last "
                                   "snapshot), and they're told when they come back.")
-                status.actions = (TAKE_OVER, maintenance_action)
+                status.actions = (TAKE_OVER,) + held_maintenance_actions
                 return status
             status.state = WorldState.HELD_BY_OTHER
             away = [claim for claim in hosts if claim.left_world]
@@ -210,7 +212,7 @@ class WorldStatusReader:
                 status.summary = f"{', '.join(status.host_names)} is playing."
             status.details += (" Join host starts the game without taking the world, so you can join their "
                                "session. They need to have started the world as a server.")
-            status.actions = (JOIN_HOST, maintenance_action)
+            status.actions = (JOIN_HOST,) + held_maintenance_actions
             return status
         if outcome is LockOutcome.OWN_SESSION_UNCLOSED:
             failed = any(claim.put_back_failed for claim in problem.blocking_claims)

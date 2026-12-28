@@ -3,11 +3,15 @@
 Run from the repo folder:  python -m unittest discover tests
 """
 
+import os
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
+from worldtorch.activity_log import world_log_path
+from worldtorch.app_config import APP_HOME_ENVIRONMENT_VARIABLE
 from worldtorch.claims import (
     Claim, ClaimKind, ClaimObserver, ClaimState, STALE_AFTER_SECONDS, write_claim,
 )
@@ -62,6 +66,11 @@ def other_claim(identity, kind=ClaimKind.SESSION, state=ClaimState.ACTIVE, heart
 class ClaimSequenceTests(unittest.TestCase):
     def setUp(self):
         self.temporary_folder = tempfile.TemporaryDirectory()
+        # The app log goes in the app's home folder: keep it in the test folder.
+        environment = mock.patch.dict(os.environ, {
+            APP_HOME_ENVIRONMENT_VARIABLE: str(Path(self.temporary_folder.name) / "app_home")})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.world = create_world(Path(self.temporary_folder.name) / "world", "Test World", "valheim")
         self.provider = FakeProvider()
         self.clock = FakeClock()
@@ -226,6 +235,49 @@ class ClaimSequenceTests(unittest.TestCase):
         set_maintenance(self.world, self.chris, self.provider, "back tonight", FAST, self.clock.sleep, self.clock)
         clear_maintenance(self.world, self.chris, self.provider, FAST, self.clock.sleep, self.clock)
         self.assertTrue(self.acquire(self.noel).acquired)
+
+    def set_maintenance(self, identity, note="testing", timings=FAST, sleep=None):
+        return set_maintenance(self.world, identity, self.provider, note, timings, sleep or self.clock.sleep,
+                               self.clock)
+
+    def test_maintenance_goes_in_the_world_log(self):
+        self.assertTrue(self.set_maintenance(self.chris, "back tonight").uploaded)
+        clear_maintenance(self.world, self.chris, self.provider, FAST, self.clock.sleep, self.clock)
+        lines = world_log_path(self.world).read_text(encoding="utf-8").splitlines()
+        self.assertTrue(lines[0].endswith("  Chris  Put the world in maintenance (\"back tonight\")."))
+        self.assertTrue(lines[1].endswith("  Chris  Took the world out of maintenance."))
+
+    def assert_maintenance_blocked(self, result, setter, says):
+        self.assertTrue(result.blocked)
+        self.assertFalse(result.uploaded)
+        self.assertIn(says, result.message)
+        maintenance = self.world.read_own_claim(setter.player_id, ClaimKind.MAINTENANCE)
+        self.assertTrue(maintenance is None or not maintenance.is_active)
+        self.assertFalse(world_log_path(self.world).exists())
+
+    def test_maintenance_cant_be_set_while_someone_holds_the_world(self):
+        self.put_claim(other_claim(self.chris))
+        result = self.set_maintenance(self.noel)
+        self.assert_maintenance_blocked(result, self.noel, "Chris has the world")
+        self.assertEqual([claim.player_name for claim in result.active_sessions], ["Chris"])
+
+    def test_maintenance_cant_be_set_over_own_unclosed_session_or_another_players_maintenance(self):
+        self.put_claim(other_claim(self.noel))
+        self.assert_maintenance_blocked(self.set_maintenance(self.noel), self.noel, "Put it back first")
+        self.put_claim(other_claim(self.noel, state=ClaimState.RELEASED))
+        self.put_claim(other_claim(self.chris, kind=ClaimKind.MAINTENANCE, note="mods"))
+        self.assert_maintenance_blocked(self.set_maintenance(self.noel), self.noel, "Chris (\"mods\") has the world")
+
+    def test_maintenance_backs_off_if_someone_claims_at_the_same_moment(self):
+        settling = LockTimings(upload_timeout_seconds=5, settle_seconds=15, poll_interval_seconds=1)
+
+        def chris_claims_during_the_settle(seconds):
+            if seconds == settling.settle_seconds:
+                self.put_claim(other_claim(self.chris))
+            self.clock.sleep(seconds)
+
+        result = self.set_maintenance(self.noel, timings=settling, sleep=chris_claims_during_the_settle)
+        self.assert_maintenance_blocked(result, self.noel, "at the same moment")
 
 
 class ClaimObserverTests(unittest.TestCase):

@@ -59,6 +59,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__, installation, updater
+from ..activity_log import log_line
 from ..app_config import (
     SharedGroup, add_group, game_save_folder, move_group_folder, remove_group, rename_group, silent_update,
 )
@@ -312,6 +313,9 @@ class MainWindow(QMainWindow):
         self.tasks = TaskRunner(self)
         self.reporter = LineReporter(self)
         self.reporter.line.connect(self.log)
+        # A session's lines: the session writes them to the log files itself, tagged with its world.
+        self.session_reporter = LineReporter(self)
+        self.session_reporter.line.connect(self._show_line)
         self.session_signals = SessionSignals(self)
         self.session_signals.phase.connect(self._set_phase)
         self.session_signals.game_started.connect(self._game_started)
@@ -337,13 +341,15 @@ class MainWindow(QMainWindow):
         # Worlds this player's session put back early (the game loaded a different world): world folder (lower
         # case) -> why. Its card says so while it stays free, until the next session of it starts.
         self._put_back_early_reasons = {}
+        # Which build, for whoever reads the log file later.
+        log_line(f"{APPLICATION_NAME} {__version__} started (player {self.identity.player_name}).")
 
         self.setWindowTitle(APPLICATION_NAME)
         self.resize(1180, 760)
         self.setMinimumSize(900, 600)
         self._build_widgets()
         self._build_shortcuts()
-        self.reporter.line.connect(self._collect_line)
+        self.session_reporter.line.connect(self._collect_line)
         self._reminder_dialog = None
         self._build_tray()
         self._show_player()
@@ -576,7 +582,16 @@ class MainWindow(QMainWindow):
 
     # --- Log -----------------------------------------------------------------------------
 
-    def log(self, text):
+    def log(self, text, world=None):
+        """A line for the activity log, also kept in the app log file (tagged
+        with the world, and copied into this player's log for its group, if
+        it's about one; see activity_log.py)."""
+        log_line(text, world, self.identity)
+        self._show_line(text)
+
+    def _show_line(self, text):
+        """Show a line in the activity log without writing it to a log file
+        (a session's lines are written as they're reported)."""
         stamp = time.strftime('%H:%M:%S')
         self.log_view.appendPlainText(f"{stamp}  {text}")
         self.last_activity_label.setText(f"{stamp}  {text}")
@@ -833,7 +848,7 @@ class MainWindow(QMainWindow):
             raise SessionError(f"The launcher needs to know where {profile.display_name} saves on this PC before "
                                f"it can copy \"{world.world_name}\" in.")
         return PlaySession(world, self.identity, get_provider(world.storage_provider), status.profile,
-                           save_folder, report=self.reporter,
+                           save_folder, report=self.session_reporter,
                            session_timings=SessionTimings(game_start_timeout_seconds=GAME_START_TIMEOUT_SECONDS))
 
     def _set_phase(self, phase):
@@ -879,18 +894,18 @@ class MainWindow(QMainWindow):
         self._collected_lines = []
         self._set_phase(STARTING)
         self._show_progress(f"Taking \"{status.world.world_name}\" and copying it in...")
-        self.log(f"Claiming \"{status.world.world_name}\"...")
+        self.log(f"Claiming \"{status.world.world_name}\"...", status.world)
 
         def start():
             return session.start(take_over=take_over, resume_own=resume_own,
                                  restore_snapshot_from=restore_snapshot_from)
 
         self.tasks.run(start, lambda result: self._session_started(status, session, result),
-                       lambda error: self._session_failed(error, "Couldn't start the session"))
+                       lambda error: self._session_failed(error, "Couldn't start the session", status.world))
 
     def _session_started(self, status, session, result):
         loaded_lines, self._collected_lines = self._collected_lines or [], None
-        self.log(result.message)
+        self.log(result.message, status.world)
         if not result.acquired:
             self._set_phase(IDLE)
             self.show_from_tray()
@@ -917,7 +932,7 @@ class MainWindow(QMainWindow):
         def play_and_finish():
             def on_tick(report):
                 for line in describe_heartbeat_problems(report):
-                    self.reporter(line)
+                    session.report(line)
             try:
                 exited = session.play(on_tick=on_tick, on_game_started=signals.game_started.emit,
                                       keep_waiting_for_game=keep_waiting_for_game)
@@ -926,7 +941,7 @@ class MainWindow(QMainWindow):
                 # put it back so it isn't left held.
                 if session.lock is not None:
                     signals.phase.emit(PUTTING_BACK)
-                    self.reporter("The game didn't start, so the world is being put back.")
+                    session.report("The game didn't start, so the world is being put back.")
                     session.finish(on_uploading=lambda: signals.phase.emit(SYNCING))
                 raise
             if not exited:
@@ -936,11 +951,11 @@ class MainWindow(QMainWindow):
                 session.wait_for_game_to_close()
                 return False, session.released_during_play
             signals.phase.emit(PUTTING_BACK)
-            self.reporter("Putting the world back...")
+            session.report("Putting the world back...")
             return True, session.finish(on_uploading=lambda: signals.phase.emit(SYNCING))
 
         self.tasks.run(play_and_finish, lambda outcome: self._session_finished(status, *outcome),
-                       lambda error: self._session_failed(error, "The session stopped"))
+                       lambda error: self._session_failed(error, "The session stopped", status.world))
 
     def _game_started(self):
         """The game is running: the window gets out of the way until it closes."""
@@ -990,7 +1005,7 @@ class MainWindow(QMainWindow):
         watch.stop()
         keep_waiting = box.clickedButton() is not put_back_button
         self.log(f"Still waiting for {game} to start." if keep_waiting
-                 else f"{game} didn't start, so the world is put back.")
+                 else f"{game} didn't start, so the world is put back.", status.world if status is not None else None)
         question.answer(keep_waiting)
 
     def _show_start_refusal(self, status, result):
@@ -1024,21 +1039,21 @@ class MainWindow(QMainWindow):
             self.refresh()
             return
         if result.backup_folder:
-            self.log(f"The previous version is kept in {result.backup_folder}")
-        self.log(result.message)
+            self.log(f"The previous version is kept in {result.backup_folder}", status.world)
+        self.log(result.message, status.world)
         # A put-back that worked needs no popup: the card going back to Ready shows it (or, put back early,
         # says why). Failures come through _session_failed, which still shows one.
         self.refresh()
 
-    def _session_failed(self, error, heading):
+    def _session_failed(self, error, heading, world=None):
         self._collected_lines = None
         self._set_phase(IDLE)
         self.show_from_tray()
         if isinstance(error, (SessionError, SaveError, OSError, ValueError)):
-            self.log(f"{heading}: {error}")
+            self.log(f"{heading}: {error}", world)
             QMessageBox.warning(self, heading, str(error))
         else:
-            self.log(f"{heading}: unexpected error: {error!r}")
+            self.log(f"{heading}: unexpected error: {error!r}", world)
             QMessageBox.critical(self, heading, f"Unexpected error: {error!r}")
         self.refresh()
 
@@ -1084,7 +1099,7 @@ class MainWindow(QMainWindow):
             return
         self.session_world_folder = str(status.folder).lower()
         self._set_phase(PUTTING_BACK)
-        self.log(f"Putting \"{status.world.world_name}\" back from your unclosed session...")
+        self.log(f"Putting \"{status.world.world_name}\" back from your unclosed session...", status.world)
 
         def upload():
             result = session.start(resume_own=True)
@@ -1096,13 +1111,14 @@ class MainWindow(QMainWindow):
             lock_result, put_back_result = outcome
             if put_back_result is None:
                 self._set_phase(IDLE)
-                self.log(lock_result.message)
+                self.log(lock_result.message, status.world)
                 QMessageBox.warning(self, "Put back", lock_result.message)
                 self.refresh()
                 return
             self._session_finished(status, True, put_back_result)
 
-        self.tasks.run(upload, done, lambda error: self._session_failed(error, "Couldn't put the world back"))
+        self.tasks.run(upload, done,
+                       lambda error: self._session_failed(error, "Couldn't put the world back", status.world))
 
     def join_host(self, status):
         self._join(status, status.host_names)
@@ -1114,9 +1130,9 @@ class MainWindow(QMainWindow):
         running = bool(find_game_processes(profile.process_name))
         if not running:
             if launch_game(profile):
-                self.log(f"Starting {profile.display_name} to join {host}...")
+                self.log(f"Starting {profile.display_name} to join {host}...", status.world)
             else:
-                self.log(f"Start {profile.display_name} now to join {host}.")
+                self.log(f"Start {profile.display_name} now to join {host}.", status.world)
         reminders = profile.join_reminders(status.world.game_world_name, host)
         dialog = ReminderDialog(
             self, f"Join {host}: {status.world.world_name}", [], reminders,
@@ -1132,36 +1148,38 @@ class MainWindow(QMainWindow):
             return
         world, identity = status.world, self.identity
         self._set_world_task_running(True)
-        self.log("Setting maintenance...")
+        self.log("Setting maintenance...", world)
 
         def work():
             return set_maintenance(world, identity, get_provider(world.storage_provider), note)
 
         def done(result):
             self._set_world_task_running(False)
-            self.log(result.message)
+            self.log(result.message, world)
             for claim in result.active_sessions:
-                self.log(f"Note: {claim.player_name} is playing right now.")
+                self.log(f"Note: {claim.player_name} is playing right now.", world)
+            if result.blocked:  # someone has the world: maintenance can't be set over them
+                QMessageBox.warning(self, "Maintenance", result.message)
             self.refresh()
 
-        self.tasks.run(work, done, lambda error: self._world_task_failed(error, "Maintenance"))
+        self.tasks.run(work, done, lambda error: self._world_task_failed(error, "Maintenance", world))
 
     def clear_maintenance(self, status):
         world, identity = status.world, self.identity
         self._set_world_task_running(True)
-        self.log("Clearing maintenance...")
+        self.log("Clearing maintenance...", world)
 
         def done(result):
             self._set_world_task_running(False)
-            self.log(result.message)
+            self.log(result.message, world)
             self.refresh()
 
         self.tasks.run(lambda: clear_maintenance(world, identity, get_provider(world.storage_provider)), done,
-                       lambda error: self._world_task_failed(error, "Maintenance"))
+                       lambda error: self._world_task_failed(error, "Maintenance", world))
 
-    def _world_task_failed(self, error, heading):
+    def _world_task_failed(self, error, heading, world=None):
         self._set_world_task_running(False)
-        self.log(f"{heading}: {error}")
+        self.log(f"{heading}: {error}", world)
         QMessageBox.warning(self, heading, str(error))
         self.refresh()
 

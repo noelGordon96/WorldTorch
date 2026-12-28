@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
+from worldtorch.activity_log import app_log_path, world_log_path
 from worldtorch.claims import (
     Claim, ClaimKind, ClaimObserver, ClaimState, SupersededClaim, describe_time_away,
 )
@@ -537,6 +538,35 @@ class PlaySessionTests(SaveTestCase):
             with self.assertRaises(SessionError) as caught:
                 noel.finish()
         self._assert_saved_aside(caught.exception, b"data " + b"saved slowly" * 100)
+
+    def test_only_the_player_holding_the_world_writes_its_world_log(self, _find):
+        write_world_files(self.noel_saves, b"v1")
+        noel = self.session(self.noel, self.noel_saves)
+        self.assertTrue(noel.start().acquired)
+        chris = self.session(self.chris, self.chris_saves)
+        self.assertFalse(chris.start().acquired)  # Noel has it: Chris's failed take isn't in the world log
+        noel.finish()
+        lines = world_log_path(self.world).read_text(encoding="utf-8").splitlines()
+        self.assertTrue(lines[0].endswith("  Noel  Took the world."))
+        self.assertTrue(lines[-1].endswith(" Released the world."))
+        self.assertIn("  Noel  Put the world back (today at ", lines[-1])
+        self.assertFalse(any("  Chris  " in line for line in lines))
+        # A takeover is written by the player taking over, who holds the world from then.
+        noel = self.session(self.noel, self.noel_saves)
+        noel.start()
+        stopped = self.world.read_own_claim(self.noel.player_id)
+        chris = self.session(self.chris, self.chris_saves)
+        self.assertTrue(chris.start(take_over=(stopped,)).acquired)
+        lines = world_log_path(self.world).read_text(encoding="utf-8").splitlines()
+        self.assertTrue(lines[-2].endswith("  Chris  Took the world over from Noel (their session had stopped)."))
+        # Noel no longer holds it, so his conflict copy goes in his own logs, not the world log.
+        with self.assertRaises(SessionError):
+            noel.finish()
+        self.assertEqual(world_log_path(self.world).read_text(encoding="utf-8").splitlines(), lines)
+        chris.finish()
+        # Every line a session reports goes into the app log, tagged with the world.
+        app_log = app_log_path().read_text(encoding="utf-8")
+        self.assertIn("  [Shared World]  Took the world over from Noel (their session had stopped).", app_log)
 
     def test_game_running_blocks_start(self, find):
         find.return_value = ["a process"]

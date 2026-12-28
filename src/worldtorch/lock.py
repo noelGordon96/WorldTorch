@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
+from .activity_log import log_line, log_world_event
 from .claims import (
     Claim, ClaimKind, ClaimState, SupersededClaim, describe_time_away, is_superseded,
 )
@@ -401,19 +402,47 @@ class SessionLock:
 class MaintenanceResult:
     uploaded: bool
     message: str
-    active_sessions: list[Claim] = field(default_factory=list)
+    active_sessions: list[Claim] = field(default_factory=list)  # sessions holding the world, if that blocked it
+    blocked: bool = False  # someone holds the world, so maintenance wasn't set
+
+
+def _maintenance_blockers(world, identity):
+    """Whoever holds the world, so maintenance can't be set now: every live
+    session claim (this player's own unclosed one too) and other players'
+    maintenance. Returns (claims, message), or ([], None) if it's free."""
+    snapshot = world.read_claims()
+    if snapshot.unreadable_files:
+        return [], "Some claim files can't be read yet (possibly still downloading). Try again shortly."
+    claims = [claim for claim in _live_claims(snapshot.claims, ())
+              if claim.kind is ClaimKind.SESSION or claim.player_id != identity.player_id]
+    if not claims:
+        return [], None
+    names = _describe_claims(claims)
+    if all(claim.player_id == identity.player_id for claim in claims):
+        return claims, ("Your last session never closed, so you still have the world. Put it back first, then "
+                        "put it in maintenance.")
+    return claims, (f"{names} has the world, so it can't be put in maintenance now. Try again once it's put "
+                    "back.")
 
 
 def set_maintenance(world, identity, provider, note, timings=LockTimings(),
                     sleep=time.sleep, clock=time.monotonic):
-    """Put the world in maintenance with a note. Any player can do this.
+    """Put the world in maintenance with a note. Any player can do this,
+    but only while nobody holds the world: whoever sets it holds the world
+    for that moment, so there's one writer to its world log at a time
+    (activity_log.py), where it's noted.
 
-    It's a sign, not a lock: it stops other players starting sessions, and
-    doesn't wait for anyone currently playing (they're listed in the result).
+    Like taking the world, it checks again after timings.settle_seconds, in
+    case someone claimed it at the same moment; then it backs off (the
+    other player backs off too, as with two sessions).
     """
     problem = _check_provider(world, provider)
     if problem:
         return MaintenanceResult(False, problem.message)
+    blockers, message = _maintenance_blockers(world, identity)
+    if message:
+        return MaintenanceResult(False, message, [claim for claim in blockers if claim.kind is ClaimKind.SESSION],
+                                 blocked=True)
     claim = Claim(
         player_id=identity.player_id,
         player_name=identity.player_name,
@@ -426,23 +455,30 @@ def set_maintenance(world, identity, provider, note, timings=LockTimings(),
     uploaded = _wait_until_synced(
         provider, world.claim_path(identity.player_id, ClaimKind.MAINTENANCE), timings, sleep, clock
     )
-    snapshot = world.read_claims()
-    sessions = [
-        item for item in snapshot.claims
-        if item.kind is ClaimKind.SESSION and item.is_active
-        and item.player_id != identity.player_id and not is_superseded(item, snapshot.claims)
-    ]
-    message = "The world is in maintenance." if uploaded else (
-        "Maintenance is set on this PC but hasn't reached the cloud yet. Check this PC is online."
-    )
-    return MaintenanceResult(uploaded, message, sessions)
+    if not uploaded:
+        # Others can't see it yet, so it doesn't hold the world: noted in this player's own logs only.
+        message = "Maintenance is set on this PC but hasn't reached the cloud yet. Check this PC is online."
+        log_line(f"Put the world in maintenance (\"{claim.note}\"), but it hasn't reached the cloud yet.", world,
+                 identity)
+        return MaintenanceResult(False, message)
+    sleep(timings.settle_seconds)  # let claims written at the same moment arrive
+    blockers, message = _maintenance_blockers(world, identity)
+    if message:
+        world.write_own_claim(claim.released())
+        return MaintenanceResult(False, f"Someone claimed the world at the same moment. {message}",
+                                 [item for item in blockers if item.kind is ClaimKind.SESSION], blocked=True)
+    log_world_event(world, identity, f"Put the world in maintenance (\"{claim.note}\").")
+    return MaintenanceResult(True, "The world is in maintenance.")
 
 
 def clear_maintenance(world, identity, provider, timings=LockTimings(),
                       sleep=time.sleep, clock=time.monotonic):
+    """Take the world out of maintenance. Noted in the world log first,
+    while this player still holds the world (activity_log.py)."""
     claim = world.read_own_claim(identity.player_id, ClaimKind.MAINTENANCE)
     if claim is None or not claim.is_active:
         return MaintenanceResult(True, "You don't have the world in maintenance.")
+    log_world_event(world, identity, "Took the world out of maintenance.")
     world.write_own_claim(claim.released())
     uploaded = _wait_until_synced(
         provider, world.claim_path(identity.player_id, ClaimKind.MAINTENANCE), timings, sleep, clock
