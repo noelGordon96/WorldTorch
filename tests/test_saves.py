@@ -144,6 +144,7 @@ class CopyAndBackupTests(SaveTestCase):
         write_world_files(self.noel_saves, b"v1")
         first = self.put_back(self.noel_saves, self.noel, None)
         self.assertEqual(first.manifest.generation, 1)
+        self.assertEqual(first.manifest.saved_by_player_name, self.noel.player_name)
         self.assertTrue(first.changed)
         self.assertIsNone(first.backup_folder)
 
@@ -232,6 +233,20 @@ class CopyAndBackupTests(SaveTestCase):
                           FAST_SAVES, self.clock.sleep, self.clock, recheck_owner=lambda: [])
         self.assertEqual(result.manifest.generation, 2)
 
+    def test_put_back_says_when_the_upload_wait_starts(self):
+        write_world_files(self.noel_saves, b"v1")
+        uploading = []
+        result = put_back(self.world, self.profile, self.provider, self.noel_saves, self.noel, None,
+                          FAST_SAVES, self.clock.sleep, self.clock, on_uploading=lambda: uploading.append(
+                              all((self.world.save_folder / item.name).is_file() for item in describe_files(
+                                  self.noel_saves, self.profile.world_file_names(self.noel_saves, "Shared")))))
+        self.assertEqual(uploading, [True])  # once, with the files already in the shared folder
+        self.assertTrue(result.changed)
+        # Nothing changed: nothing to upload, so it isn't called.
+        put_back(self.world, self.profile, self.provider, self.noel_saves, self.noel, result.manifest,
+                 FAST_SAVES, self.clock.sleep, self.clock, on_uploading=lambda: uploading.append(False))
+        self.assertEqual(uploading, [True])
+
     def test_copy_in_waits_for_files_still_downloading(self):
         write_world_files(self.noel_saves, b"v1")
         first = self.put_back(self.noel_saves, self.noel, None)
@@ -239,7 +254,7 @@ class CopyAndBackupTests(SaveTestCase):
         newer = SaveManifest(2, first.manifest.files[:-1] + (SavedFile("Shared/_main.2.ok", 4, "0" * 64),))
         with self.assertRaises(SaveError) as caught:
             self.copy_in(self.chris_saves, newer)
-        self.assertIn("version 2", str(caught.exception))
+        self.assertIn("hasn't finished downloading", str(caught.exception))
         self.assertEqual(list(self.chris_saves.iterdir()), [])
         self.assertTrue(self.copy_in(self.chris_saves, first.manifest).copied)
 
@@ -405,7 +420,8 @@ class PlaySessionTests(SaveTestCase):
         noel = self.session(self.noel, self.noel_saves)
         noel.report = reports.append
         noel.start()
-        self.assertIn("Copied in world save version 1.", reports)
+        self.assertTrue(any(line.startswith("Copied in the world as put back today at ") for line in reports),
+                        reports)  # when it was put back, not a version number
         self.assertEqual(world_data(self.noel_saves)[0], b"data " + b"v1" * 100)
         noel.finish()
         self.assertFalse((self.noel_saves / "Shared").exists())
@@ -689,6 +705,7 @@ class PlaySessionTests(SaveTestCase):
         self.assertFalse(noel.check_during_play(watcher))
         self.assertTrue(noel.check_during_play(watcher))
         self.assertEqual(noel.released_during_play.manifest.generation, 1)
+        self.assertEqual(noel.released_during_play_reason, f"{noel.profile.display_name} loaded a different world.")
         self.assertFalse(self.world.read_own_claim(self.noel.player_id).is_active)
         self.assertEqual(world_data(self.world.save_folder)[0], b"data " + b"played" * 100)
         self.assertIs(noel.finish(), noel.released_during_play)
@@ -843,6 +860,35 @@ class WaitForGameExitTests(unittest.TestCase):
     def test_returns_true_when_the_game_exits(self):
         with mock.patch("worldtorch.game.find_game_processes", return_value=[]):
             self.assertTrue(wait_for_game_exit(load_profile("valheim"), lambda: None, 1, sleep=lambda s: None))
+
+
+class SaveTimeTests(unittest.TestCase):
+    """Players are shown when a save was put back, not its version number."""
+
+    def test_the_save_time_reads_as_a_day_and_a_clock_time(self):
+        from worldtorch.save_manifest import describe_saved_at
+        now = datetime(2026, 12, 28, 21, 0).astimezone()
+
+        def saved(local_time):
+            return SaveManifest(3, (), saved_at_utc=local_time.astimezone().isoformat())
+
+        self.assertEqual(describe_saved_at(saved(datetime(2026, 12, 28, 14, 5)), now), "today at 14:05")
+        self.assertEqual(describe_saved_at(saved(datetime(2026, 12, 27, 21, 40)), now), "yesterday at 21:40")
+        self.assertEqual(describe_saved_at(saved(datetime(2026, 12, 24, 18, 2)), now), "on 24 Dec at 18:02")
+        self.assertEqual(describe_saved_at(saved(datetime(2025, 11, 3, 9, 30)), now), "on 3 Nov 2025 at 09:30")
+        self.assertIsNone(describe_saved_at(SaveManifest(3, ()), now))  # put back before times were recorded
+        self.assertIsNone(describe_saved_at(None, now))
+        self.assertIsNone(describe_saved_at(SaveManifest(3, (), saved_at_utc="not a time"), now))
+
+    def test_the_save_time_is_optional_in_a_claim(self):
+        files = (SavedFile("Shared/_main.2.db2", 10, "0" * 64),)
+        timed = SaveManifest(4, files, saved_at_utc="2026-12-28T20:40:00+00:00", saved_by_player_name="Noel")
+        self.assertEqual(SaveManifest.from_json_data(timed.to_json_data()), timed)
+        older = SaveManifest(4, files)  # written by a version before save times and names
+        self.assertNotIn("saved_at_utc", older.to_json_data())
+        self.assertNotIn("saved_by_player_name", older.to_json_data())
+        self.assertEqual(SaveManifest.from_json_data({"generation": 4, "files": [
+            {"name": "Shared/_main.2.db2", "size_bytes": 10, "sha256": "0" * 64}]}), older)
 
 
 if __name__ == "__main__":

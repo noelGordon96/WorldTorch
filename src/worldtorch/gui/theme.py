@@ -37,6 +37,7 @@ WOOD_HOVER = "#6b4429"
 # indicators only, never for decoration.
 STATUS_GREEN = "#3ddc84"
 STATUS_AMBER = "#ffc247"
+STATUS_YELLOW = "#ffe45c"  # still uploading after a put-back
 STATUS_RED = "#ff5c5c"
 STATUS_BLUE = "#5aa9ff"
 STATUS_PURPLE = "#b48cff"
@@ -233,6 +234,16 @@ QPlainTextEdit#activityLog {{
     color: {TEXT_MUTED};
     font-family: "Consolas";
     font-size: 9pt;
+}}
+QProgressBar {{
+    background: {SURFACE_RAISED};
+    border: 1px solid {BORDER};
+    border-radius: 4px;
+    max-height: 8px;
+}}
+QProgressBar::chunk {{
+    background: {ACCENT};
+    border-radius: 3px;
 }}
 QRadioButton, QCheckBox {{
     spacing: 8px;

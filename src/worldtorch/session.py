@@ -75,6 +75,7 @@ class PlaySession:
         self.lock = None
         self.current_manifest = None  # the save this session started from
         self.released_during_play = None  # the PutBackResult, if the world was released mid-game
+        self.released_during_play_reason = ""  # why, for the player: e.g. "Valheim loaded a different world."
         self._last_snapshot = None
         self._last_snapshot_attempt = None
         self._shared_world_open = False  # the game's log showed the shared world loaded, not yet closed
@@ -261,11 +262,13 @@ class PlaySession:
             pass
         return True
 
-    def _release_while_running(self, reason):
-        """Put the shared world back and release it, leaving the game running."""
+    def _release_while_running(self, reason, short_reason):
+        """Put the shared world back and release it, leaving the game running.
+        short_reason (one sentence) goes in released_during_play_reason."""
         self.report(f"{reason} Putting the shared world back and releasing it; the game keeps running.")
         result = self.finish()
         self.released_during_play = result
+        self.released_during_play_reason = short_reason
         self.report(result.message)
         self.report(f"The world is free for other players. Don't go back into \"{self.world.game_world_name}\" "
                     f"in this run of {self.profile.display_name}: close it and start from the launcher to play "
@@ -278,7 +281,7 @@ class PlaySession:
         loaded again (noted on the claim). Returns True once the world was
         released."""
         if self._take_release_request():
-            return self._release_while_running("Release requested.")
+            return self._release_while_running("Release requested.", "A release was requested.")
         if log_watcher is None:
             return False
         game = self.profile.display_name
@@ -302,17 +305,24 @@ class PlaySession:
                 else:
                     self.report(f"{game} loaded the shared world \"{name}\".")
             else:
-                return self._release_while_running(f"{game} loaded a different world (\"{name}\").")
+                return self._release_while_running(f"{game} loaded a different world (\"{name}\").",
+                                                   f"{game} loaded a different world.")
         return False
 
-    def play(self, on_tick=None, watch_log=True):
+    def play(self, on_tick=None, watch_log=True, on_game_started=None, keep_waiting_for_game=None):
         """Launch the game and wait for it to exit, calling tick() about every
         heartbeat interval. on_tick receives each HeartbeatReport.
+
+        on_game_started() is called once the game's process is seen. If it
+        isn't seen within game_start_timeout_seconds, keep_waiting_for_game()
+        is asked: True waits that long again (and asks again), False (or no
+        keep_waiting_for_game) raises SessionError, with the world still held.
 
         Returns True when the game exits. Returns False, with the game still
         running, if the world was released during play (another world
         loaded, or a release was requested); released_during_play then holds
-        the PutBackResult and finish() just returns it.
+        the PutBackResult (and released_during_play_reason says why), and
+        finish() just returns it. wait_for_game_to_close() then waits on.
         """
         release_request_path(self.world).unlink(missing_ok=True)  # an old request doesn't count
         log_watcher = GameLogWatcher.for_profile(self.profile) if watch_log else None
@@ -322,10 +332,14 @@ class PlaySession:
             self.report(f"Starting {self.profile.display_name} through Steam...")
         else:
             self.report(f"Start {self.profile.display_name} now.")
-        if not wait_for_game_start(self.profile, self.session_timings.game_start_timeout_seconds,
-                                   self._sleep, self._clock):
-            raise SessionError(f"{self.profile.display_name} didn't start within "
-                               f"{self.session_timings.game_start_timeout_seconds:.0f} seconds.")
+        while not wait_for_game_start(self.profile, self.session_timings.game_start_timeout_seconds,
+                                      self._sleep, self._clock):
+            if keep_waiting_for_game is None or not keep_waiting_for_game():
+                raise SessionError(f"{self.profile.display_name} didn't start within "
+                                   f"{self.session_timings.game_start_timeout_seconds:.0f} seconds.")
+            self.report(f"Still waiting for {self.profile.display_name} to start...")
+        if on_game_started is not None:
+            on_game_started()
         self.report(f"{self.profile.display_name} is running. The world is put back when it exits"
                     + (" or another world loads." if log_watcher is not None else "."))
 
@@ -348,11 +362,19 @@ class PlaySession:
         self.report(f"{self.profile.display_name} has exited.")
         return True
 
+    def wait_for_game_to_close(self):
+        """After the world was released during play (play() returned False):
+        wait, with nothing more to check, until the game closes."""
+        wait_for_game_exit(self.profile, lambda: False, self.session_timings.log_poll_seconds, self._sleep)
+        self.report(f"{self.profile.display_name} has exited.")
+
     # --- Finish ---------------------------------------------------------------------
 
-    def finish(self):
+    def finish(self, on_uploading=None):
         """Put the world back and release it, then move it out of the game's
         save folder into this PC's local backups. Returns the PutBackResult.
+        on_uploading: called once the files are copied into the shared folder
+        and the wait for them to upload starts (see put_back).
 
         If another player took over this session meanwhile, nothing is put
         back (their world is the live one): this PC's copy is saved aside as
@@ -380,7 +402,7 @@ class PlaySession:
         try:
             result = put_back(self.world, self.profile, self.provider, self.save_folder, self.identity,
                               self.current_manifest, self.save_timings, self._sleep, self._clock,
-                              recheck_owner=self._other_owners)
+                              recheck_owner=self._other_owners, on_uploading=on_uploading)
         except WorldTakenOverError as error:
             self._save_aside_as_conflict(error.owners)
         except (SaveError, OSError) as error:

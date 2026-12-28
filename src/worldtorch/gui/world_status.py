@@ -16,6 +16,7 @@ from ..claims import STALE_AFTER_SECONDS, ClaimKind, ClaimObserver, describe_tim
 from ..game_install import find_game_executable, find_steam_artwork
 from ..lock import LockOutcome, check_can_start_session
 from ..profiles import ProfileError, load_profile
+from ..save_manifest import describe_saved_at
 from ..saves import latest_save_manifest
 from ..storage import get_provider
 from ..world import open_world
@@ -56,7 +57,9 @@ class WorldStatus:
     host_names: tuple = ()     # players hosting it now (for joining)
     stopped_claims: list = field(default_factory=list)  # stale claims to take over
     own_maintenance: bool = False
-    save_version: int | None = None
+    save_version: int | None = None  # the latest save's generation (for the app; players see saved_at)
+    saved_at: str | None = None  # when the latest save was put back, as describe_saved_at says it, if recorded
+    saved_by: str = ""  # the player who put the latest save back, if recorded
     game_executable: Path | None = None  # the game's exe on this PC, for its icon
     game_artwork: object = None  # Steam's cached pictures of the game on this PC (SteamArtwork), or None
     duplicate_folders: tuple = ()  # every folder holding a copy of this world, if there's more than one
@@ -89,9 +92,11 @@ def _duplicate_status(copies):
     first = copies[0]
     lines = []
     for copy in copies:
-        version = (f"save version {copy.save_version}" if copy.save_version is not None
-                   else "no save recorded on this PC")
-        lines.append(f"  {copy.folder} ({version})")
+        if copy.save_version is None:
+            saved = "no save recorded on this PC"
+        else:
+            saved = f"saved {copy.saved_at}" if copy.saved_at else "save time not recorded"
+        lines.append(f"  {copy.folder} ({saved})")
     return WorldStatus(
         first.folder, WorldState.PROBLEM, first.title, f"There are {len(copies)} copies of this world.",
         details=("The same world is in more than one folder:\n" + "\n".join(lines) + "\nPlaying one copy wouldn't "
@@ -157,6 +162,8 @@ class WorldStatusReader:
         observer.observe(session_claims, now)
         latest = latest_save_manifest(snapshot.claims)
         status.save_version = latest.generation if latest is not None else None
+        status.saved_at = describe_saved_at(latest)
+        status.saved_by = latest.saved_by_player_name if latest is not None else ""
         own_maintenance = next((claim for claim in snapshot.claims
                                 if claim.kind is ClaimKind.MAINTENANCE and claim.player_id == identity.player_id
                                 and claim.is_active), None)
@@ -166,10 +173,9 @@ class WorldStatusReader:
         problem = check_can_start_session(world, identity, provider)
         if problem is None:
             status.state = WorldState.FREE
-            status.summary = "Free to play." + _version_text(status.save_version)
+            status.summary = "Free to play." + _saved_text(status)
             if status.own_maintenance:
-                status.summary = f"You put it in maintenance (\"{own_maintenance.note}\")." \
-                                 + _version_text(status.save_version)
+                status.summary = f"You put it in maintenance (\"{own_maintenance.note}\")." + _saved_text(status)
             status.details = ("Nobody has the world. Play takes it, copies the latest save into "
                               f"{profile.display_name} and starts the game.")
             if status.save_version is None:
@@ -238,5 +244,11 @@ class WorldStatusReader:
         return status
 
 
-def _version_text(version):
-    return f" Save version {version}." if version is not None else " No save yet."
+def _saved_text(status):
+    """When the latest save was put back, and by whom, for the summary: " Saved today at 12:19 by Noel."
+    (nothing if the time wasn't recorded; without the name if that wasn't)."""
+    if status.save_version is None:
+        return " No save yet."
+    if not status.saved_at:
+        return ""
+    return f" Saved {status.saved_at}" + (f" by {status.saved_by}." if status.saved_by else ".")

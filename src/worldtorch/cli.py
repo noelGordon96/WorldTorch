@@ -20,6 +20,7 @@ from .lock import LockOutcome, clear_maintenance, find_conflicted_copies, set_ma
 from .overrides import read_overrides
 from .player_world_settings import release_request_path
 from .profiles import available_profiles, load_profile
+from .save_manifest import describe_saved_at
 from .saves import SaveError, latest_save_manifest, list_backups, read_snapshot
 from .session import PlaySession, SessionError, SessionTimings
 from .storage import ProviderStatus, get_provider
@@ -209,7 +210,10 @@ def _print_save_summary(world, snapshot):
     else:
         holders = [claim.player_name for claim in snapshot.claims
                    if claim.save_manifest is not None and claim.save_manifest.generation == latest.generation]
-        print(f"Save: version {latest.generation} (recorded by {', '.join(holders)})")
+        # The version stays as a detail: the backup folders listed below are named by it.
+        saved_at = describe_saved_at(latest)
+        print(f"Save: put back {saved_at or 'at a time not recorded'} (version {latest.generation}, recorded by "
+              f"{', '.join(holders)})")
     backups = list_backups(world)
     if backups:
         print(f"Backups: {len(backups)} (" + ", ".join(folder.name for folder, _info in backups) + ")")

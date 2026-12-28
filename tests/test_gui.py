@@ -281,7 +281,7 @@ class AddWorldTests(LocalSetupTestCase):
                 sessions.append(arguments)
 
             def import_local_world(self):
-                return mock.Mock(message="Put back world save version 1.")
+                return mock.Mock(message="Put the world back (today at 21:40).")
 
         request = AddWorldRequest(self.root / "New World", other_saves, world_name="New World",
                                   game_profile="valheim", game_world_name="New World", import_local_world=True)
@@ -289,7 +289,7 @@ class AddWorldTests(LocalSetupTestCase):
         self.assertEqual(world.game_world_name, "New World")
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0][4], other_saves)  # the import uses the folder picked
-        self.assertIn("Put back world save version 1.", lines)
+        self.assertIn("Put the world back (today at 21:40).", lines)
         self.assertEqual(game_save_folder(load_profile("valheim")), other_saves)  # now for every Valheim world
 
 
@@ -419,7 +419,7 @@ class WindowSmokeTests(LocalSetupTestCase):
         self.assertIn("Noel", window.player_button.text())
         window.world_list.setCurrentRow(1)  # picking a card shows that world
         self.assertEqual(window.hero.title, "Held World")
-        self.assertEqual(window.world_list.card(1).entry.pill_text, "Hosted")
+        self.assertEqual(window.world_list.card(1).entry.pill_text, "In use by Chris")
         self.assertEqual(window.action_buttons[0].text(), "JOIN HOST")
         window.log("Something happened")
         self.assertIn("Something happened", window.last_activity_label.text())
@@ -526,6 +526,264 @@ class WindowSmokeTests(LocalSetupTestCase):
         self.assertFalse(window.isVisible())
         window.phase = "idle"
         window.tray = None
+
+    def test_closing_never_stops_a_session_even_without_a_tray(self):
+        from PySide6.QtGui import QCloseEvent
+        from worldtorch.gui.main_window import IDLE, PLAYING, PUTTING_BACK, STARTING, MainWindow
+        window = MainWindow(self.noel, auto_refresh=False)
+        self.addCleanup(window.deleteLater)
+        window.tray = None
+        for phase in (STARTING, PLAYING, PUTTING_BACK):
+            window.phase = phase
+            event = QCloseEvent()
+            with mock.patch("worldtorch.gui.main_window.os._exit") as exit_process, \
+                    mock.patch.object(window, "showMinimized") as minimize, \
+                    mock.patch("worldtorch.gui.main_window.QMessageBox.warning") as warning:
+                window.closeEvent(event)
+            self.assertFalse(event.isAccepted())  # the session carries on
+            exit_process.assert_not_called()
+            warning.assert_not_called()
+            minimize.assert_called_once()  # no tray to hide to, so it's minimized
+        window.phase = IDLE
+
+    def test_the_lock_flow_shows_in_the_window(self):
+        from worldtorch.gui.main_window import IDLE, PLAYING, PUTTING_BACK, STARTING, MainWindow
+        from worldtorch.gui.world_status import WorldStatusReader
+        world = self.make_world()
+        other = self.make_world("Other World")
+        reader = WorldStatusReader(find_executable=lambda profile: None, find_artwork=lambda profile: None)
+        statuses = [reader.read(folder, self.noel, 0.0, provider_for=lambda name: FakeProvider())
+                    for folder in (other.folder, world.folder)]
+        window = MainWindow(self.noel, auto_refresh=False)
+        self.addCleanup(window.deleteLater)
+        window.tray = mock.Mock()  # off screen there's no real tray
+        window._statuses_read(statuses)
+        window.show()
+        session = mock.Mock()
+        with mock.patch.object(window, "_new_session", return_value=session), \
+                mock.patch.object(window.tasks, "run") as run:
+            window.start_session(statuses[1])
+        run.assert_called_once()
+        # Taking the world: the window stays up, with a progress bar, and the world's card says so.
+        self.assertTrue(window.isVisible())
+        self.assertEqual(window.phase, STARTING)
+        self.assertFalse(window.progress_panel.isHidden())
+        self.assertIn("Taking", window.progress_label.text())
+        window.tray.showMessage.assert_not_called()  # no toast
+        self.assertEqual(window.world_list.card(1).entry.pill_text, "Starting")  # not the picked card
+        self.assertEqual(window.world_list.card(0).entry.pill_text, "Ready")
+        # The game is running: the window steps aside.
+        window._game_started()
+        self.assertEqual(window.phase, PLAYING)
+        self.assertFalse(window.isVisible())
+        self.assertEqual(window.world_list.card(1).entry.pill_text, "Playing")
+        # The game closed: the window comes back and shows the world being put back.
+        window._set_phase(PUTTING_BACK)
+        self.assertTrue(window.isVisible())
+        self.assertFalse(window.progress_panel.isHidden())
+        self.assertIn("Putting \"Shared World\" back", window.progress_label.text())
+        self.assertEqual(window.world_list.card(1).entry.pill_text, "Putting back")
+        window._set_phase(IDLE)
+        self.assertTrue(window.progress_panel.isHidden())
+        self.assertEqual(window.world_list.card(1).entry.pill_text, "Ready")
+        window.hide()
+        window.tray = None
+
+    def test_a_slow_game_start_offers_to_put_the_world_back(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QMessageBox
+        from worldtorch.gui.main_window import GameStartQuestion, MainWindow
+        window = MainWindow(self.noel, auto_refresh=False)
+        self.addCleanup(window.deleteLater)
+        seen = []
+
+        def click(text):
+            def answer():
+                box = next(widget for widget in self.application.topLevelWidgets()
+                           if isinstance(widget, QMessageBox) and widget.isVisible())
+                seen.append([button.text() for button in box.buttons()])
+                next(button for button in box.buttons() if button.text() == text).click()
+            return answer
+
+        for text, keep_waiting in (("Put the world back", False), ("Keep waiting", True)):
+            question = GameStartQuestion()
+            QTimer.singleShot(0, click(text))
+            window._ask_about_slow_game_start(question)
+            self.assertEqual(question.wait(), keep_waiting)
+        self.assertEqual(set(seen[0]), {"Put the world back", "Keep waiting"})
+        window.hide()
+
+    def test_a_put_back_that_worked_shows_no_popup(self):
+        from worldtorch.gui.main_window import MainWindow
+        from worldtorch.save_manifest import SaveManifest
+        from worldtorch.saves import PutBackResult
+        window = MainWindow(self.noel, auto_refresh=False)
+        self.addCleanup(window.deleteLater)
+        status = mock.Mock()
+        status.world.world_name = "Coast"
+        status.world.storage_provider = "onedrive"
+        status.world.save_folder = self.root / "save"
+        for upload_confirmed in (True, False):
+            result = PutBackResult(SaveManifest(1, ()), True, None, upload_confirmed,
+                                   "Put the world back (today at 21:40).")
+            with mock.patch("worldtorch.gui.main_window.QMessageBox.information") as information, \
+                    mock.patch("worldtorch.gui.main_window.QMessageBox.warning") as warning, \
+                    mock.patch.object(window, "refresh"):
+                window._session_finished(status, True, result)
+            information.assert_not_called()
+            warning.assert_not_called()  # not even when it hasn't finished uploading: the card says Syncing
+            self.assertIn("Put the world back", window.last_activity_label.text())  # still in the activity log
+        window.hide()
+
+    def test_a_world_still_uploading_shows_syncing_until_it_is_synced(self):
+        from worldtorch.gui import theme
+        from worldtorch.gui.main_window import IDLE, PUTTING_BACK, SYNCING, MainWindow
+        from worldtorch.gui.world_status import WorldStatusReader
+        from worldtorch.save_manifest import SaveManifest, SavedFile
+        from worldtorch.saves import PutBackResult
+        world = self.make_world()
+        reader = WorldStatusReader(find_executable=lambda profile: None, find_artwork=lambda profile: None)
+        statuses = [reader.read(world.folder, self.noel, 0.0, provider_for=lambda name: FakeProvider())]
+        window = MainWindow(self.noel, auto_refresh=False)
+        self.addCleanup(window.deleteLater)
+        window._statuses_read(statuses)
+        # During the put-back: Putting back, then Syncing (yellow) while the upload is awaited.
+        window.session_world_folder = str(world.folder).lower()
+        window._set_phase(PUTTING_BACK)
+        window._set_phase(SYNCING)
+        self.assertEqual((window.world_list.card(0).entry.pill_text, window.world_list.card(0).entry.pill_colour),
+                         ("Syncing", theme.STATUS_YELLOW))
+        self.assertIn("finish uploading", window.progress_label.text())
+        # Released before the upload finished: the card stays on Syncing, with no popup.
+        result = PutBackResult(SaveManifest(1, (SavedFile("Shared/_main.2.db2", 1, "0" * 64),)), True, None, False,
+                               "Put the world back (today at 21:40).")
+        with mock.patch("worldtorch.gui.main_window.QMessageBox.warning") as warning, \
+                mock.patch.object(window, "refresh"):
+            window._session_finished(statuses[0], True, result)
+        warning.assert_not_called()
+        self.assertEqual(window.phase, IDLE)
+        self.assertEqual(window.world_list.card(0).entry.pill_text, "Syncing")
+        self.assertEqual(window.summary_label.text(), "Syncing.")
+        window._statuses_read(statuses, still_syncing={str(world.folder).lower()})  # a refresh: still uploading
+        self.assertEqual(window.world_list.card(0).entry.pill_text, "Syncing")
+        window._statuses_read(statuses, still_syncing=set())  # a refresh: synced
+        self.assertEqual(window.world_list.card(0).entry.pill_text, "Ready")
+        window.hide()
+
+    def test_a_world_put_back_early_is_released_silently_and_the_card_says_why(self):
+        from worldtorch.gui.main_window import IDLE, PUT_BACK_EARLY, MainWindow
+        from worldtorch.gui.world_status import WorldStatusReader
+        from worldtorch.save_manifest import SaveManifest
+        from worldtorch.saves import PutBackResult
+        world = self.make_world()
+        reader = WorldStatusReader(find_executable=lambda profile: None, find_artwork=lambda profile: None)
+        statuses = [reader.read(world.folder, self.noel, 0.0, provider_for=lambda name: FakeProvider())]
+        window = MainWindow(self.noel, auto_refresh=False)
+        self.addCleanup(window.deleteLater)
+        window.tray = mock.Mock()  # off screen there's no real tray
+        window._statuses_read(statuses)
+        window.show()
+        session = mock.Mock()
+        session.play.return_value = False  # the game loaded a different world: released while it runs on
+        session.released_during_play = PutBackResult(SaveManifest(2, ()), True, None, True,
+                                                     "Put the world back (today at 21:40).")
+        session.released_during_play_reason = "Valheim loaded a different world."
+        lock_result = mock.Mock(acquired=True, message="Claimed.")
+        with mock.patch.object(window, "_new_session", return_value=session), \
+                mock.patch.object(window.tasks, "run") as run:
+            window.start_session(statuses[0])
+            window._session_started(statuses[0], session, lock_result)
+        play_and_finish = run.call_args[0][0]
+        window._reminder_dialog.close()
+        window._game_started()
+        self.assertFalse(window.isVisible())
+        with mock.patch("worldtorch.gui.main_window.QMessageBox.information") as information, \
+                mock.patch("worldtorch.gui.main_window.QMessageBox.warning") as warning, \
+                mock.patch("worldtorch.gui.main_window.QApplication.alert") as alert, \
+                mock.patch.object(window, "show_from_tray") as show:
+            outcome = play_and_finish()  # as the session's thread would
+            # Put back early: nothing takes focus from the game, and the session goes on until it closes.
+            session.wait_for_game_to_close.assert_called_once()
+            self.assertEqual(outcome, (False, session.released_during_play))
+            self.assertEqual(window.phase, PUT_BACK_EARLY)
+            self.assertFalse(window.isVisible())
+            show.assert_not_called()
+            information.assert_not_called()
+            warning.assert_not_called()
+            alert.assert_not_called()
+            window.tray.showMessage.assert_not_called()
+            self.assertEqual(window.world_list.card(0).entry.summary,
+                             "Put back early: Valheim loaded a different world.")
+        # The game closed: the window comes back as usual, with no popup, and the card says why.
+        with mock.patch("worldtorch.gui.main_window.QMessageBox.information") as information, \
+                mock.patch.object(window, "refresh"):
+            window._session_finished(statuses[0], *outcome)
+        information.assert_not_called()
+        self.assertEqual(window.phase, IDLE)
+        self.assertTrue(window.isVisible())
+        self.assertEqual(window.world_list.card(0).entry.pill_text, "Ready")
+        self.assertEqual(window.summary_label.text(), "Put back early: Valheim loaded a different world.")
+        # The next session of the world no longer says so.
+        with mock.patch.object(window, "_new_session", return_value=session), \
+                mock.patch.object(window.tasks, "run"):
+            window.start_session(statuses[0])
+        self.assertEqual(window.world_list.card(0).entry.summary, "You're taking it.")
+        window.phase = IDLE
+        window.hide()
+        window.tray = None
+
+    def test_files_synced_asks_the_sync_service_about_every_file(self):
+        from worldtorch.gui.main_window import files_synced
+        provider = mock.Mock()
+        provider.file_sync_state.side_effect = lambda path: (FileSyncState.SYNCED if path.name == "done"
+                                                             else FileSyncState.NOT_SYNCED)
+        self.assertTrue(files_synced(provider, [Path("done")]))
+        self.assertFalse(files_synced(provider, [Path("done"), Path("busy")]))
+        provider.file_sync_state.side_effect = OSError("can't tell")
+        self.assertFalse(files_synced(provider, [Path("done")]))
+
+    def test_a_free_world_says_when_it_was_saved_not_its_version(self):
+        from worldtorch.gui.world_status import WorldStatusReader
+        from worldtorch.save_manifest import SaveManifest, utc_now_text
+        world = self.make_world()
+        reader = WorldStatusReader(find_executable=lambda profile: None, find_artwork=lambda profile: None)
+        status = reader.read(world.folder, self.noel, 0.0, provider_for=lambda name: FakeProvider())
+        self.assertIn("No save yet.", status.summary)
+        world.write_own_claim(Claim(player_id=self.chris.player_id, player_name="Chris", kind=ClaimKind.SESSION,
+                                    state=ClaimState.RELEASED,
+                                    save_manifest=SaveManifest(9, (), saved_at_utc=utc_now_text(),
+                                                               saved_by_player_name="Chris")))
+        status = reader.read(world.folder, self.noel, 0.0, provider_for=lambda name: FakeProvider())
+        self.assertRegex(status.summary, r"^Free to play\. Saved today at \d\d:\d\d by Chris\.$")
+        world.write_own_claim(Claim(player_id=self.chris.player_id, player_name="Chris", kind=ClaimKind.SESSION,
+                                    state=ClaimState.RELEASED,
+                                    save_manifest=SaveManifest(9, (), saved_at_utc=utc_now_text())))
+        status = reader.read(world.folder, self.noel, 0.0, provider_for=lambda name: FakeProvider())
+        self.assertRegex(status.summary, r"^Free to play\. Saved today at \d\d:\d\d\.$")  # name not recorded
+        world.write_own_claim(Claim(player_id=self.chris.player_id, player_name="Chris", kind=ClaimKind.SESSION,
+                                    state=ClaimState.RELEASED, save_manifest=SaveManifest(9, ())))
+        status = reader.read(world.folder, self.noel, 0.0, provider_for=lambda name: FakeProvider())
+        self.assertEqual(status.summary, "Free to play.")  # put back before save times were recorded
+
+    def test_play_tells_when_the_game_starts_and_asks_before_giving_up_on_it(self):
+        from worldtorch.session import PlaySession, SessionError, SessionTimings
+        world = self.make_world()
+        profile = load_profile("valheim")
+        session = PlaySession(world, self.noel, FakeProvider(), profile, self.saves, report=lambda text: None,
+                              session_timings=SessionTimings(game_start_timeout_seconds=120))
+        started, asked = [], []
+        with mock.patch("worldtorch.session.launch_game", return_value=True), \
+                mock.patch("worldtorch.session.wait_for_game_start", side_effect=[[], ["game"]]), \
+                mock.patch("worldtorch.session.wait_for_game_exit", return_value=True):
+            self.assertTrue(session.play(watch_log=False, on_game_started=lambda: started.append(True),
+                                         keep_waiting_for_game=lambda: asked.append(True) or True))
+        self.assertEqual((asked, started), ([True], [True]))  # asked once, then the game was seen
+        with mock.patch("worldtorch.session.launch_game", return_value=True), \
+                mock.patch("worldtorch.session.wait_for_game_start", return_value=[]):
+            with self.assertRaises(SessionError):  # put back instead
+                session.play(watch_log=False, on_game_started=lambda: started.append(True),
+                             keep_waiting_for_game=lambda: False)
+        self.assertEqual(started, [True])
 
     def test_empty_window(self):
         from worldtorch.gui.main_window import MainWindow

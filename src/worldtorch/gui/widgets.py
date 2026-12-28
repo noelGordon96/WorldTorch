@@ -15,10 +15,11 @@ from PySide6.QtWidgets import QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 from . import artwork, theme
 from .world_status import WorldState
 
-# Short status words for pills, and their colours.
+# Short status words for pills, and their colours. "In use by" is followed
+# by the names of the friends who have the world (see the main window).
 STATUS_PILLS = {
     WorldState.FREE: ("Ready", theme.STATUS_GREEN),
-    WorldState.HELD_BY_OTHER: ("Hosted", theme.STATUS_AMBER),
+    WorldState.HELD_BY_OTHER: ("In use by", theme.STATUS_AMBER),
     WorldState.STOPPED: ("Stopped", theme.STATUS_RED),
     WorldState.OWN_SESSION_UNCLOSED: ("Unclosed", theme.STATUS_BLUE),
     WorldState.OWN_PUT_BACK_FAILED: ("Put back failed", theme.STATUS_RED),

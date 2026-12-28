@@ -46,7 +46,7 @@ from pathlib import Path
 
 from .json_files import read_json, replace_file, write_json_atomically
 from .player_world_settings import local_backups_folder
-from .save_manifest import SaveManifest, SavedFile, describe_files, files_match
+from .save_manifest import SaveManifest, SavedFile, describe_files, describe_saved_at, files_match, utc_now_text
 from .storage import FileSyncState
 
 BACKUP_INFO_FILE_NAME = "backup.json"
@@ -366,8 +366,9 @@ def copy_in(world, profile, provider, save_folder, expected_manifest,
         expected_manifest = SaveManifest(
             0, describe_files(world.save_folder, profile.world_file_names(world.save_folder, world.game_world_name)))
     elif not _wait_for_shared_save(world, expected_manifest, timings, sleep, clock):
+        saved_at = describe_saved_at(expected_manifest)
         raise SaveError(
-            f"The latest world save (version {expected_manifest.generation}) hasn't finished "
+            "The latest world save" + (f" (put back {saved_at})" if saved_at else "") + " hasn't finished "
             f"downloading to this PC after {timings.download_timeout_seconds:.0f} seconds. "
             "If the player who put it back went offline straight away, it arrives when they're back online."
         )
@@ -382,8 +383,10 @@ def copy_in(world, profile, provider, save_folder, expected_manifest,
     _remove_files_not_in(profile, world, save_folder, expected_names)
     if not files_match(save_folder, expected_manifest):
         raise SaveError("The copied world files don't match the shared save. Nothing was played; try again.")
+    saved_at = describe_saved_at(expected_manifest)
     return CopyInResult(expected_manifest, True, local_backup,
-                        f"Copied in world save version {expected_manifest.generation}.")
+                        f"Copied in the world as put back {saved_at}." if saved_at
+                        else "Copied in the latest world save.")
 
 
 # --- Put back -----------------------------------------------------------------
@@ -423,7 +426,8 @@ def _wait_until_uploaded(provider, paths, timeout_seconds, poll_interval_seconds
 
 
 def put_back(world, profile, provider, save_folder, identity, current_manifest,
-             timings=SaveTimings(), sleep=time.sleep, clock=time.monotonic, *, recheck_owner=None):
+             timings=SaveTimings(), sleep=time.sleep, clock=time.monotonic, *, recheck_owner=None,
+             on_uploading=None):
     """Copy the game's world files back into the shared folder.
 
     current_manifest: the save this session started from (None if the shared
@@ -432,6 +436,8 @@ def put_back(world, profile, provider, save_folder, identity, current_manifest,
     recheck_owner: called right before the shared save is touched; returns the
     claims of other players who hold the world now (empty if it's still this
     player's). If any do, nothing is written and WorldTakenOverError is raised.
+    on_uploading: called once the files are copied, as the wait for the sync
+    service to upload them starts.
     """
     names = profile.world_file_names(save_folder, world.game_world_name)
     missing = [name for name in names if not (Path(save_folder) / name).is_file()]
@@ -458,14 +464,17 @@ def put_back(world, profile, provider, save_folder, identity, current_manifest,
             raise WorldTakenOverError(owners)
     world.save_folder.mkdir(parents=True, exist_ok=True)
     backup_folder = _move_to_backup(world, current_manifest, identity.player_name)
-    new_manifest = SaveManifest((current_manifest.generation if current_manifest else 0) + 1, files)
+    new_manifest = SaveManifest((current_manifest.generation if current_manifest else 0) + 1, files,
+                                saved_at_utc=utc_now_text(), saved_by_player_name=identity.player_name)
     _copy_files(save_folder, world.save_folder, names)
     if not files_match(world.save_folder, new_manifest):
         raise SaveError("The world files changed while they were being copied. Run the put-back again.")
 
+    if on_uploading is not None:
+        on_uploading()
     uploaded = _wait_until_uploaded(provider, [world.save_folder / name for name in names],
                                     timings.upload_timeout_seconds, timings.poll_interval_seconds, sleep, clock)
-    message = f"Put back world save version {new_manifest.generation}."
+    message = f"Put the world back ({describe_saved_at(new_manifest)})."
     try:
         clear_own_snapshot(world, identity)
     except OSError as error:

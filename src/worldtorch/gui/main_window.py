@@ -15,14 +15,26 @@ Bottom: the latest thing the launcher did; open it for the whole activity log.
 Pick before launch: the world is taken and copied in before the game
 starts, then a reminder says what was loaded and what to pick in the game.
 When someone else has the world, Join host starts the game without taking
-it. When the game exits, the world is put back and the result says
-whether anything changed.
+it. When the game exits, the world is put back; a popup only follows if
+that failed (the result is in the activity log).
 
-Play and Resume hide the window to the system tray once the world is being
-taken; the session keeps watching the game in the background. When the game
-closes, the world is put back and released, and the window comes back with
-the result. Closing the window with no session running exits the app;
-during a session it only hides to the tray.
+Play and Resume keep the window up while the world is taken and copied in,
+with a progress bar under the actions, and the world's card shows each step
+(Starting, Playing, Putting back, Syncing). Once the game is seen running,
+the window hides to the system tray, which shows the app is running. If the
+game isn't seen within 2 minutes, the window comes back and offers to put the
+world back. When the game closes, the window comes back and shows the world
+being put back, then Syncing (yellow) while the sync service uploads it,
+then Ready. If the upload isn't done when the world is released, the card
+stays on Syncing until each refresh finds it synced. If the game loads a
+different world mid-session, the world is put back and released silently
+(no popup, tray message or showing the window, which would take focus from
+a full-screen game) and the session goes on until the game closes; then
+the window comes back as usual, and the card says why ("Put back early:
+Valheim loaded a different world."). Closing the window with no
+session running exits the app; during a session it only hides (to the tray,
+or minimized without one), and the session carries on until the world is put
+back and released.
 
 Only one session runs at a time. Statuses refresh in the background about
 every 15 seconds; another player's stopped session is only recognised
@@ -35,6 +47,7 @@ player is asked first, and no means nothing is downloaded or copied.
 """
 
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -42,7 +55,7 @@ from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu,
-    QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from .. import __version__, installation, updater
@@ -54,13 +67,13 @@ from ..game import find_game_processes, launch_game
 from ..identity import rename_player
 from ..lock import LockOutcome, clear_maintenance, set_maintenance
 from ..saves import SaveError, read_snapshot
-from ..session import PlaySession, SessionError
+from ..session import PlaySession, SessionError, SessionTimings
 from ..shared_root import (
     GroupFolderRenameError, find_world_folders, group_folder_name, group_name_from_folder, read_group_name,
     rename_shared_root,
 )
 from ..shortcuts import ShortcutError, create_desktop_shortcut
-from ..storage import get_provider
+from ..storage import FileSyncState, get_provider
 from . import theme
 from .artwork import GameIcons, GamePictures
 from .setup_dialogs import AddWorldWizard, ask_new_group, ask_save_folder, ask_shared_group, carry_out_add_world
@@ -116,6 +129,10 @@ def ask_about_renaming_group_folder(parent, group, new_name, new_folder_name):
 
 REFRESH_INTERVAL_MILLISECONDS = 15_000
 ACTIVITY_LOG_HEIGHT = 170
+# How long the window waits for the game to start before offering to put the world back
+# (Steam hanging, a failed launch). Launch times differ between PCs; this is a safe pick.
+GAME_START_TIMEOUT_SECONDS = 120
+GAME_START_POLL_MILLISECONDS = 2000  # while that offer is up, how often to look for the game again
 
 ACTION_LABELS = {
     PLAY: "Play",
@@ -128,8 +145,38 @@ ACTION_LABELS = {
 }
 APPLICATION_NAME = "WorldTorch"
 
-# Session phases: only while playing may the launcher be closed anyway.
-IDLE, STARTING, PLAYING, PUTTING_BACK = "idle", "starting", "playing", "putting back"
+# Session phases: only while playing may the launcher be quit anyway. Starting
+# lasts until the game is seen running. Syncing: the world is back in the
+# shared folder, waiting for the sync service to upload it before it's released.
+# Put back early: the world was put back and released while the game runs on (it
+# loaded a different world); the session lasts until the game closes.
+IDLE, STARTING, PLAYING, PUTTING_BACK, SYNCING = "idle", "starting", "playing", "putting back", "syncing"
+PUT_BACK_EARLY = "put back early"
+
+# What the world's summary and details say during this player's own session.
+SESSION_PHASE_TEXT = {
+    STARTING: ("You're taking it.", "The launcher is taking the world, copying it in and starting the game. "
+               "The window steps aside once the game is running."),
+    PLAYING: ("You're playing.", "The world is yours while the game runs. When the game closes, the window comes "
+              "back and puts the world back."),
+    PUTTING_BACK: ("You're putting it back.", "The launcher is putting the world back and releasing it. Closing "
+                   "the window doesn't stop this: it finishes in the background."),
+    SYNCING: ("Syncing.", "The world is back in the shared folder, waiting for it to finish uploading. Then it's "
+              "released. Closing the window doesn't stop this: it finishes in the background."),
+    PUT_BACK_EARLY: ("Put back early.", "The world was put back and released while the game keeps running, so "
+                     "other players can have it. Don't go back into it in this run of the game: close the game "
+                     "and play it from the launcher. The window comes back when the game closes."),
+}
+# A world put back early, after the game closed: its card says why, and that it's free.
+PUT_BACK_EARLY_DETAILS = "The world was put back and released while the game was still running. It's free to play."
+# A world put back and released whose files hadn't finished uploading: shown until the sync service says they have.
+STILL_SYNCING_TEXT = ("Syncing.", "The world was put back and released, but it hasn't finished uploading yet. Keep "
+                      "this PC on and online until this says Ready.")
+
+
+def put_back_early_text(reason):
+    """The summary of a world put back early, e.g. "Put back early: Valheim loaded a different world."."""
+    return f"Put back early: {reason}" if reason else SESSION_PHASE_TEXT[PUT_BACK_EARLY][0]
 
 
 def describe_heartbeat_problems(report):
@@ -148,6 +195,14 @@ def describe_heartbeat_problems(report):
     return lines
 
 
+def files_synced(provider, paths):
+    """Whether the sync service has finished uploading every one of these files (False if it can't be told)."""
+    try:
+        return all(provider.file_sync_state(path) is FileSyncState.SYNCED for path in paths)
+    except OSError:
+        return False
+
+
 def blank_tray_icon():
     """A plain placeholder for the tray if the app's icon file is missing: a
     blank rounded tile in the theme's colours (a fully clear icon couldn't be
@@ -164,8 +219,32 @@ def blank_tray_icon():
 
 
 class SessionSignals(QObject):
-    """Tells the window, from the session's thread, which phase it's in."""
+    """Tells the window, from the session's thread, which phase it's in, that
+    the game is running, when the game is slow to start (with the
+    GameStartQuestion the session waits on), and that the world was put back
+    early while the game runs on (with why)."""
     phase = Signal(str)
+    game_started = Signal()
+    game_start_slow = Signal(object)
+    put_back_early = Signal(str)
+
+
+class GameStartQuestion:
+    """The game hasn't started in time: the session's thread waits here
+    (wait()) until the window answers (answer()) whether to keep waiting for
+    the game or put the world back."""
+
+    def __init__(self):
+        self._answered = threading.Event()
+        self.keep_waiting = False
+
+    def answer(self, keep_waiting):
+        self.keep_waiting = keep_waiting
+        self._answered.set()
+
+    def wait(self):
+        self._answered.wait()
+        return self.keep_waiting
 
 
 class ReminderDialog(QDialog):
@@ -235,6 +314,9 @@ class MainWindow(QMainWindow):
         self.reporter.line.connect(self.log)
         self.session_signals = SessionSignals(self)
         self.session_signals.phase.connect(self._set_phase)
+        self.session_signals.game_started.connect(self._game_started)
+        self.session_signals.game_start_slow.connect(self._ask_about_slow_game_start)
+        self.session_signals.put_back_early.connect(self._put_back_early)
         self.status_reader = WorldStatusReader()
         self.icons = GameIcons()
         self.pictures = GamePictures()
@@ -249,6 +331,12 @@ class MainWindow(QMainWindow):
         self._auto_play_row = None  # --world-id or --world: the row to play once the statuses are read
         self._world_task_running = False  # adding a world or changing maintenance
         self._closing = False  # set as the app shuts down; background waits check it
+        # Worlds put back whose files hadn't finished uploading: world folder (lower case) -> (provider, the
+        # shared save's file paths). Each refresh checks them; a world leaves once all its files are synced.
+        self._syncing_worlds = {}
+        # Worlds this player's session put back early (the game loaded a different world): world folder (lower
+        # case) -> why. Its card says so while it stays free, until the next session of it starts.
+        self._put_back_early_reasons = {}
 
         self.setWindowTitle(APPLICATION_NAME)
         self.resize(1180, 760)
@@ -295,8 +383,10 @@ class MainWindow(QMainWindow):
             self.show_from_tray()
 
     def hide_to_tray(self, message=""):
-        """Hide the window to the tray (only if there is a tray)."""
+        """Hide the window to the tray; without a tray, minimize it instead
+        (it can't be hidden with nothing to bring it back from)."""
         if self.tray is None:
+            self.showMinimized()
             return
         self.hide()
         if message:
@@ -389,6 +479,21 @@ class MainWindow(QMainWindow):
         self.action_row.addStretch(1)  # action buttons go in before it
         self.action_buttons = []
 
+        # While the world is being taken or put back: what's happening, and a progress bar (no countdown,
+        # so the timing behind it can change).
+        self.progress_panel = QWidget()
+        progress_layout = QVBoxLayout(self.progress_panel)
+        progress_layout.setContentsMargins(0, 0, 0, 0)
+        progress_layout.setSpacing(6)
+        self.progress_label = QLabel()
+        self.progress_label.setWordWrap(True)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)  # busy: no promise of how long
+        self.progress_bar.setTextVisible(False)
+        progress_layout.addWidget(self.progress_label)
+        progress_layout.addWidget(self.progress_bar)
+        self.progress_panel.hide()
+
         self.shortcut_button = QPushButton("Desktop shortcut")
         self.shortcut_button.setToolTip("A shortcut that opens the launcher straight to this world and plays it.")
         self.shortcut_button.clicked.connect(self.make_shortcut)
@@ -409,6 +514,7 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(self.hero)
         content_layout.addSpacing(8)
         content_layout.addLayout(self.action_row)
+        content_layout.addWidget(self.progress_panel)
         content_layout.addSpacing(10)
         content_layout.addWidget(self.summary_label)
         content_layout.addWidget(self.details_label, 1)
@@ -488,6 +594,7 @@ class MainWindow(QMainWindow):
         identity = self.identity
         reader = self.status_reader
         groups = list(self.groups) if self.groups is not None else None
+        syncing = dict(self._syncing_worlds)
 
         def read_all():
             # All groups' worlds together, by world name, then group.
@@ -495,7 +602,9 @@ class MainWindow(QMainWindow):
             found.sort(key=lambda pair: (pair[0].name.lower(), pair[1].lower()))
             statuses = combine_duplicate_copies(
                 [reader.read(folder, identity, time.monotonic()) for folder, _group in found])
-            return statuses, {str(folder).lower(): group for folder, group in found}
+            still_syncing = {folder for folder, (provider, paths) in syncing.items()
+                             if not files_synced(provider, paths)}
+            return statuses, {str(folder).lower(): group for folder, group in found}, still_syncing
 
         self.tasks.run(read_all, lambda result: self._statuses_read(*result), self._refresh_failed)
 
@@ -506,17 +615,47 @@ class MainWindow(QMainWindow):
     def _is_session_world(self, status):
         return self.phase != IDLE and self.session_world_folder == str(status.folder).lower()
 
+    def _is_still_syncing(self, status):
+        """Put back and released by this player, but not uploaded yet (and nobody else has it now)."""
+        return (not self._is_session_world(status) and status.state is WorldState.FREE
+                and str(status.folder).lower() in self._syncing_worlds)
+
     def _pill_for(self, status):
         if self._is_session_world(status):
-            return self.phase.capitalize(), theme.ACCENT
-        return STATUS_PILLS[status.state]
+            return self.phase.capitalize(), theme.STATUS_YELLOW if self.phase == SYNCING else theme.ACCENT
+        if self._is_still_syncing(status):
+            return "Syncing", theme.STATUS_YELLOW
+        text, colour = STATUS_PILLS[status.state]
+        if status.state is WorldState.HELD_BY_OTHER and status.host_names:
+            text = f"{text} {', '.join(status.host_names)}"
+        return text, colour
+
+    def _put_back_early_reason(self, status):
+        """Why this player's session put the world back early (None if it didn't, or someone else has it now)."""
+        folder = str(status.folder).lower()
+        if folder not in self._put_back_early_reasons:
+            return None
+        if self._is_session_world(status) or status.state is WorldState.FREE:
+            return self._put_back_early_reasons[folder]
+        return None
+
+    def _summary_for(self, status):
+        """The world's one-line summary: during this player's own session, what the session is doing."""
+        put_back_early_reason = self._put_back_early_reason(status)
+        if put_back_early_reason is not None:
+            return put_back_early_text(put_back_early_reason)
+        if self._is_session_world(status) and self.phase in SESSION_PHASE_TEXT:
+            return SESSION_PHASE_TEXT[self.phase][0]
+        if self._is_still_syncing(status):
+            return STILL_SYNCING_TEXT[0]
+        return status.summary
 
     def _card_entry(self, status):
         pill_text, pill_colour = self._pill_for(status)
         return CardEntry(
             title=status.title,
             game_name=status.profile.display_name if status.profile else "Unknown game",
-            summary=status.summary,
+            summary=self._summary_for(status),
             pill_text=pill_text,
             pill_colour=pill_colour,
             icon=self.icons.icon(status.game_executable),
@@ -534,8 +673,16 @@ class MainWindow(QMainWindow):
         artwork = status.game_artwork
         return self.pictures.picture(getattr(artwork, kind)) if artwork is not None else None
 
-    def _statuses_read(self, statuses, group_names=None):
+    def _statuses_read(self, statuses, group_names=None, still_syncing=None):
         self._refreshing = False
+        if still_syncing is not None:  # worlds whose files have finished uploading stop showing Syncing
+            self._syncing_worlds = {folder: watched for folder, watched in self._syncing_worlds.items()
+                                    if folder in still_syncing}
+        # Once someone has a world put back early, its card stops saying why.
+        self._put_back_early_reasons = {
+            str(status.folder).lower(): self._put_back_early_reasons[str(status.folder).lower()]
+            for status in statuses if str(status.folder).lower() in self._put_back_early_reasons
+            and (status.state is WorldState.FREE or self._is_session_world(status))}
         selected = self.selected_status()
         selected_folder = str(selected.folder).lower() if selected else None
         self.statuses = statuses
@@ -621,10 +768,14 @@ class MainWindow(QMainWindow):
                             self.icons.icon(status.game_executable), self._pill_for(status),
                             background=self._game_picture(status, "background"),
                             logo=self._game_picture(status, "logo"))
-        self.summary_label.setText(status.summary)
+        self.summary_label.setText(self._summary_for(status))
         details = status.details
         if self._is_session_world(status):
-            details = f"Your session is {self.phase}. " + details if details else f"Your session is {self.phase}."
+            details = SESSION_PHASE_TEXT.get(self.phase, ("", f"Your session is {self.phase}."))[1]
+        elif self._is_still_syncing(status):
+            details = STILL_SYNCING_TEXT[1]
+        elif self._put_back_early_reason(status) is not None:
+            details = PUT_BACK_EARLY_DETAILS
         self.details_label.setText(details)
         enabled = self.phase == IDLE and not self.tasks_busy_with_world()
         for index, action in enumerate(status.actions):
@@ -682,29 +833,53 @@ class MainWindow(QMainWindow):
             raise SessionError(f"The launcher needs to know where {profile.display_name} saves on this PC before "
                                f"it can copy \"{world.world_name}\" in.")
         return PlaySession(world, self.identity, get_provider(world.storage_provider), status.profile,
-                           save_folder, report=self.reporter)
+                           save_folder, report=self.reporter,
+                           session_timings=SessionTimings(game_start_timeout_seconds=GAME_START_TIMEOUT_SECONDS))
 
     def _set_phase(self, phase):
         self.phase = phase
         if phase == IDLE:
             self.session_world_folder = None
+            self.progress_panel.hide()
+        elif phase == PUTTING_BACK:
+            # The step where silence is worst: the window comes back to show it.
+            self._show_progress(f"Putting \"{self._session_world_name()}\" back and releasing it...")
+            self.show_from_tray()
+        elif phase == SYNCING:
+            self._show_progress(f"Waiting for \"{self._session_world_name()}\" to finish uploading...")
         self._show_player()
+        self._show_session_cards()
         self._show_selected(self.world_list.currentRow())
 
+    def _session_world_name(self):
+        status = next((status for status in self.statuses if self._is_session_world(status)), None)
+        return status.world.world_name if status is not None and status.world is not None else "the world"
+
+    def _show_progress(self, text):
+        self.progress_label.setText(text)
+        self.progress_panel.show()
+
+    def _show_session_cards(self):
+        """Keep every card's pill and summary in step with the session phase, not only the picked one."""
+        for row, status in enumerate(self.statuses):
+            if row < self.world_list.count():
+                self.world_list.card(row).set_entry(self._card_entry(status))
+
     def start_session(self, status, resume_own=False, take_over=(), restore_snapshot_from=None):
-        """Take the world and copy it in (off the window's thread), then show
-        the reminder and play."""
+        """Take the world and copy it in (off the window's thread), showing
+        it in the window, then show the reminder and play. The window stays
+        up until the game is running."""
         try:
             session = self._new_session(status)
         except SessionError as error:
             QMessageBox.warning(self, "Play", str(error))
             return
         self.session_world_folder = str(status.folder).lower()
+        self._put_back_early_reasons.pop(self.session_world_folder, None)
         self._collected_lines = []
         self._set_phase(STARTING)
-        self.log(f"Claiming \"{status.world.world_name}\" (this takes about 20 seconds)...")
-        self.hide_to_tray(f"Taking \"{status.world.world_name}\" (about 20 seconds). The launcher waits here in "
-                          "the tray while you play, and comes back when the game closes.")
+        self._show_progress(f"Taking \"{status.world.world_name}\" and copying it in...")
+        self.log(f"Claiming \"{status.world.world_name}\"...")
 
         def start():
             return session.start(take_over=take_over, resume_own=resume_own,
@@ -722,8 +897,8 @@ class MainWindow(QMainWindow):
             self._show_start_refusal(status, result)
             self.refresh()
             return
-        self._set_phase(PLAYING)
         profile = status.profile
+        self._show_progress(f"Starting {profile.display_name}... The window steps aside once it's running.")
         reminders = profile.play_reminders(status.world.game_world_name)
         # Its own window (no parent), so it stays up while the main window is in the tray.
         dialog = ReminderDialog(
@@ -734,28 +909,89 @@ class MainWindow(QMainWindow):
         dialog.show()
         signals = self.session_signals
 
+        def keep_waiting_for_game():
+            question = GameStartQuestion()
+            signals.game_start_slow.emit(question)
+            return question.wait()
+
         def play_and_finish():
             def on_tick(report):
                 for line in describe_heartbeat_problems(report):
                     self.reporter(line)
             try:
-                exited = session.play(on_tick=on_tick)
+                exited = session.play(on_tick=on_tick, on_game_started=signals.game_started.emit,
+                                      keep_waiting_for_game=keep_waiting_for_game)
             except SessionError:
                 # The game never started, so the world copied in is unchanged:
                 # put it back so it isn't left held.
                 if session.lock is not None:
                     signals.phase.emit(PUTTING_BACK)
                     self.reporter("The game didn't start, so the world is being put back.")
-                    session.finish()
+                    session.finish(on_uploading=lambda: signals.phase.emit(SYNCING))
                 raise
             if not exited:
+                # Put back and released while the game runs on (it loaded a different world): quietly, with
+                # nothing to take focus from the game, and the session goes on until the game closes.
+                signals.put_back_early.emit(session.released_during_play_reason)
+                session.wait_for_game_to_close()
                 return False, session.released_during_play
             signals.phase.emit(PUTTING_BACK)
             self.reporter("Putting the world back...")
-            return True, session.finish()
+            return True, session.finish(on_uploading=lambda: signals.phase.emit(SYNCING))
 
         self.tasks.run(play_and_finish, lambda outcome: self._session_finished(status, *outcome),
                        lambda error: self._session_failed(error, "The session stopped"))
+
+    def _game_started(self):
+        """The game is running: the window gets out of the way until it closes."""
+        self.progress_panel.hide()
+        self._set_phase(PLAYING)
+        self.hide_to_tray()
+
+    def _put_back_early(self, reason):
+        """The world was put back and released while the game runs on: only
+        the cards change. No popup, tray message, flash or showing the
+        window, since any of those would take focus from a full-screen game."""
+        if self.session_world_folder is not None:
+            self._put_back_early_reasons[self.session_world_folder] = reason
+        self._set_phase(PUT_BACK_EARLY)
+
+    def _ask_about_slow_game_start(self, question):
+        """The game wasn't seen within GAME_START_TIMEOUT_SECONDS (Steam
+        hangs, the launch failed): bring the window back and offer to put the
+        world back, so it isn't left held with nothing running, or to keep
+        waiting. If the game turns up while this is asked, it keeps waiting
+        by itself. The answer goes to the session's thread (question)."""
+        status = next((status for status in self.statuses if self._is_session_world(status)), None)
+        game = status.profile.display_name if status is not None and status.profile else "The game"
+        process_name = status.profile.process_name if status is not None and status.profile else None
+        self.show_from_tray()
+        self._show_progress(f"Waiting for {game} to start...")
+        box = QMessageBox(self)
+        box.setWindowTitle(APPLICATION_NAME)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"{game} hasn't started after {round(GAME_START_TIMEOUT_SECONDS / 60)} minutes.")
+        box.setInformativeText("If Steam is stuck or the game failed to start, put the world back so it isn't "
+                               "left held with nothing running. If it's still loading, keep waiting.")
+        put_back_button = box.addButton("Put the world back", QMessageBox.ButtonRole.DestructiveRole)
+        keep_waiting_button = box.addButton("Keep waiting", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(put_back_button)
+        box.setEscapeButton(keep_waiting_button)
+
+        def look_for_game():
+            if process_name and find_game_processes(process_name):
+                keep_waiting_button.click()  # it started after all
+
+        watch = QTimer(box)
+        watch.setInterval(GAME_START_POLL_MILLISECONDS)
+        watch.timeout.connect(look_for_game)
+        watch.start()
+        box.exec()
+        watch.stop()
+        keep_waiting = box.clickedButton() is not put_back_button
+        self.log(f"Still waiting for {game} to start." if keep_waiting
+                 else f"{game} didn't start, so the world is put back.")
+        question.answer(keep_waiting)
 
     def _show_start_refusal(self, status, result):
         box = QMessageBox(self)
@@ -776,22 +1012,22 @@ class MainWindow(QMainWindow):
             self._join(status, hosts)
 
     def _session_finished(self, status, exited, result):
+        if result is not None and result.changed and result.manifest is not None and not result.upload_confirmed:
+            # Not uploaded yet: the card goes on showing Syncing (no popup) until the sync service says it's
+            # done. Noted before the phase ends, so the card never shows Ready in between.
+            world = status.world
+            self._syncing_worlds[str(status.folder).lower()] = (
+                get_provider(world.storage_provider), [world.save_folder / item.name for item in result.manifest.files])
         self._set_phase(IDLE)
         self.show_from_tray()
-        title = status.world.world_name
         if result is None:
             self.refresh()
             return
         if result.backup_folder:
             self.log(f"The previous version is kept in {result.backup_folder}")
         self.log(result.message)
-        if exited:
-            heading = "The game closed and the world was put back." if result.changed else "The game closed."
-            QMessageBox.information(self, title, f"{heading}\n\n{result.message}")
-        else:
-            QMessageBox.information(
-                self, title, f"{status.profile.display_name} loaded a different world, so the shared world was "
-                f"put back and released while the game keeps running.\n\n{result.message}")
+        # A put-back that worked needs no popup: the card going back to Ready shows it (or, put back early,
+        # says why). Failures come through _session_failed, which still shows one.
         self.refresh()
 
     def _session_failed(self, error, heading):
@@ -854,7 +1090,7 @@ class MainWindow(QMainWindow):
             result = session.start(resume_own=True)
             if not result.acquired:
                 return result, None
-            return result, session.finish()
+            return result, session.finish(on_uploading=lambda: self.session_signals.phase.emit(SYNCING))
 
         def done(outcome):
             lock_result, put_back_result = outcome
@@ -1148,15 +1384,12 @@ class MainWindow(QMainWindow):
             event.accept()
             QApplication.quit()
             return
-        if self.tray is not None:
-            # A session is running: keep watching the game from the tray.
-            event.ignore()
-            self.hide_to_tray("Still running in the tray: the world is put back when the game closes.")
-            return
-        if self._confirm_quit_during_session():
-            event.accept()
-            os._exit(0)
+        # A session is running: closing the window never stops it, so a lock
+        # is never stranded. The app carries on (from the tray, or minimized
+        # without one) until the world is put back and released.
         event.ignore()
+        self.hide_to_tray("Still running in the tray. Closing the window doesn't stop the session: the world is "
+                          "still put back and released.")
 
     def _shut_down(self):
         self._closing = True  # stops the update check's watching, so waiting for tasks doesn't hang
@@ -1168,7 +1401,10 @@ class MainWindow(QMainWindow):
     def _confirm_quit_during_session(self):
         """Ask whether to quit while a session runs. True means quit now: the
         session thread is waiting on the game, so the caller ends the process
-        like a crash. The claim stays active, and Resume or Put back recovers it."""
+        like a crash. The claim stays active, and Resume or Put back recovers it.
+        Once the world was put back early, there's nothing left to lose: True."""
+        if self.phase == PUT_BACK_EARLY:
+            return True
         if self.phase != PLAYING:
             QMessageBox.warning(self, APPLICATION_NAME, f"The launcher is {self.phase} the world. Wait until "
                                 "it's done, so the world isn't left half copied.")
