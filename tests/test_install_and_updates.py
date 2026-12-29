@@ -609,6 +609,30 @@ class InstallationTests(unittest.TestCase):
                 self.assertEqual(installation.installed_version(), installation.__version__)
                 self.assertFalse(installation.should_replace_installed_copy())  # run again: starts that copy
 
+    def test_a_launched_exe_gets_a_clean_environment(self):
+        # Inherited, these made an updated exe load the old exe's deleted temp folder.
+        inherited = {
+            "PATH": r"C:\Windows",
+            "_PYI_ARCHIVE_FILE": r"C:\old\WorldTorch.exe",
+            "_PYI_APPLICATION_HOME_DIR": r"C:\Temp\_MEI1234",
+            "_pyi_parent_process_level": "1",
+            "_MEIPASS2": r"C:\Temp\_MEI1234",
+        }
+        self.assertEqual(installation.clean_launch_environment(inherited),
+                         {"PATH": r"C:\Windows", "PYINSTALLER_RESET_ENVIRONMENT": "1"})
+        self.assertIn("_PYI_ARCHIVE_FILE", inherited)  # the original is left alone
+
+        started = mock.Mock()
+        executable = Path(r"C:\Programs\WorldTorch\WorldTorch.exe")
+        with mock.patch.dict(os.environ, {"_PYI_ARCHIVE_FILE": r"C:\old\WorldTorch.exe"}):
+            installation.launch(executable, ["--from-app"], start=started)
+        command, = started.call_args.args
+        self.assertEqual(command, [str(executable), "--from-app"])
+        environment = started.call_args.kwargs["env"]
+        self.assertNotIn("_PYI_ARCHIVE_FILE", environment)
+        self.assertEqual(environment["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+        self.assertEqual(started.call_args.kwargs["cwd"], str(executable.parent))
+
 
 class SilentUpdateSettingTests(TemporaryHomeTestCase):
     def test_silent_update_is_on_by_default_and_written_into_the_config(self):

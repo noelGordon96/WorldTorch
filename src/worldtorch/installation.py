@@ -190,8 +190,25 @@ def remove_previous_executable():
         pass  # still running or locked: try again next start
 
 
-def launch(executable, arguments=()):
-    """Start the exe on its own (it keeps running after this process exits)."""
+def clean_launch_environment(environment=None):
+    """A copy of environment (default: this process's) for starting another
+    packaged exe: without the variables PyInstaller sets for this exe
+    (_PYI_..., and _MEIPASS2 from older builds), and with
+    PYINSTALLER_RESET_ENVIRONMENT=1, which tells the new exe's bootloader to
+    ignore any it still finds. Otherwise the new exe takes itself for a
+    child of this one and loads its files from this exe's temporary folder,
+    which this exe deletes as it exits ("No module named '_socket'")."""
+    environment = dict(os.environ if environment is None else environment)
+    for name in list(environment):
+        if name.upper().startswith("_PYI_") or name.upper() == "_MEIPASS2":
+            del environment[name]
+    environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return environment
+
+
+def launch(executable, arguments=(), start=subprocess.Popen):
+    """Start the exe on its own (it keeps running after this process exits),
+    with a clean environment (clean_launch_environment)."""
     flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    subprocess.Popen([str(executable), *arguments], close_fds=True, creationflags=flags,
-                     cwd=str(Path(executable).parent))
+    start([str(executable), *arguments], close_fds=True, creationflags=flags,
+          cwd=str(Path(executable).parent), env=clean_launch_environment())
