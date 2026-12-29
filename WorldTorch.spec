@@ -19,6 +19,7 @@ a = Analysis(
     datas=[
         (os.path.join(REPO, "profiles"), "profiles"),  # read by profiles.profiles_folder()
         (ICON, "assets"),  # the window and taskbar icon, read by gui.theme.app_icon_path()
+        (os.path.join(REPO, "assets", "checkmark.svg"), "assets"),  # a checked checkbox's tick (gui.theme)
     ],
     hiddenimports=[],
     hookspath=[],

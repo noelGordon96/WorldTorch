@@ -4,7 +4,8 @@ AppSettingsDialog (Settings > App settings): the player's default name (used
 in every group without a name of its own), whether updates install without
 asking, how long the window waits for the game to start, buttons that open
 the install folder, the settings folder and the log file, the version, and
-an Uninstall button (grayed out until the uninstall flow is built).
+an Uninstall button (only for the installed app: it closes the window and
+asks the main window to close WorldTorch and open the uninstaller).
 
 GroupSettingsDialog (Settings > Groups > a group): the group's name (renamed
 for everyone), its nickname on this PC, the player's name in it, its shared
@@ -30,7 +31,8 @@ from PySide6.QtWidgets import (
 
 from ..app_config import MAXIMUM_GAME_START_TIMEOUT_MINUTES, MINIMUM_GAME_START_TIMEOUT_MINUTES
 
-UNINSTALL_NOT_READY_TIP = "Not available yet: uninstalling comes in a later version."
+UNINSTALL_TIP = "Close WorldTorch and open the uninstaller."
+UNINSTALL_NOT_INSTALLED_TIP = "Only the installed app can be uninstalled (this one is running from source)."
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ class AppSettings:
     install_folder: Path
     settings_folder: Path
     log_file: Path
+    uninstall_available: bool = False  # only the installed app can be uninstalled
 
 
 def _heading(text):
@@ -122,9 +125,11 @@ class AppSettingsDialog(QDialog):
         layout.addLayout(folders)
         layout.addWidget(_note("Send the log file in when something goes wrong: it says what the launcher did."))
 
+        self.uninstall_requested = False
         self.uninstall_button = QPushButton("Uninstall...")
-        self.uninstall_button.setEnabled(False)  # turned on by the uninstall flow, once it's built
-        self.uninstall_button.setToolTip(UNINSTALL_NOT_READY_TIP)
+        self.uninstall_button.setEnabled(settings.uninstall_available)
+        self.uninstall_button.setToolTip(UNINSTALL_TIP if settings.uninstall_available else UNINSTALL_NOT_INSTALLED_TIP)
+        self.uninstall_button.clicked.connect(self._request_uninstall)
         version_label = QLabel(f"Version {settings.version}")
         version_label.setObjectName("mutedText")
         version_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -152,6 +157,12 @@ class AppSettingsDialog(QDialog):
         return replace(self.settings, default_player_name=self.player_name_edit.text().strip(),
                        silent_update=self.silent_update_check.isChecked(),
                        game_start_timeout_minutes=self.timeout_spin.value())
+
+    def _request_uninstall(self):
+        """Close the window (unsaved changes are dropped) and leave the
+        uninstall to the main window: uninstall_requested."""
+        self.uninstall_requested = True
+        self.reject()
 
     def _accept_settings(self):
         if not self.player_name_edit.text().strip():

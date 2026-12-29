@@ -12,6 +12,12 @@ kept and run like a portable program never downgrades the app
 installed copy. The installed copy's version is recorded next to it
 (installed_version.json) whenever it's installed or updated. Running from
 source, nothing is installed.
+
+The uninstaller is a copy of the installed exe kept next to it, named
+"Uninstall WorldTorch.exe" (uninstaller_executable). Run under that name,
+the app opens only its uninstall window (is_uninstaller; see uninstall.py).
+The installed copy refreshes it each time it starts (refresh_uninstaller),
+so it's in step after an install or an update.
 """
 
 import os
@@ -26,6 +32,7 @@ from .json_files import read_json, write_json_atomically
 
 INSTALL_FOLDER_NAME = "WorldTorch"
 INSTALLED_EXECUTABLE_NAME = "WorldTorch.exe"
+UNINSTALLER_EXECUTABLE_NAME = "Uninstall WorldTorch.exe"
 INSTALLED_VERSION_FILE_NAME = "installed_version.json"
 INSTALLED_VERSION_FORMAT_VERSION = 1
 
@@ -137,6 +144,42 @@ def install_running_copy():
         temporary.unlink(missing_ok=True)
     record_installed_version(__version__)
     return target
+
+
+def uninstaller_executable():
+    """The uninstaller: a copy of the installed exe, next to it."""
+    return install_folder() / UNINSTALLER_EXECUTABLE_NAME
+
+
+def is_uninstaller():
+    """Whether the running exe is the uninstaller (the app's exe under the uninstaller's name)."""
+    running = running_executable()
+    return running is not None and running.name.lower() == UNINSTALLER_EXECUTABLE_NAME.lower()
+
+
+def refresh_uninstaller():
+    """Make the uninstaller a copy of the installed exe, if it's missing or
+    isn't one (its size or time differs: copies keep the time). Written to a
+    temporary name, then renamed into place. Returns whether it's in step
+    afterwards; a failure (say, it's running) is left for the next start."""
+    source, target = installed_executable(), uninstaller_executable()
+    try:
+        if not source.is_file():
+            return False
+        if target.is_file():
+            source_status, target_status = source.stat(), target.stat()
+            if (source_status.st_size == target_status.st_size
+                    and int(source_status.st_mtime) == int(target_status.st_mtime)):
+                return True
+        temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            shutil.copy2(source, temporary)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
 
 
 def remove_previous_executable():

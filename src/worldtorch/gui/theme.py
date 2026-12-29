@@ -16,6 +16,7 @@ from pathlib import Path
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPalette
 
 APP_ICON_FILE_NAME = "WorldTorch.ico"
+CHECKMARK_FILE_NAME = "checkmark.svg"  # the tick in a checked checkbox
 
 BACKGROUND = "#07393f"       # the window
 SURFACE = "#0a454c"          # panels
@@ -254,6 +255,26 @@ QRadioButton::indicator:checked {{
     border: 3px solid {SURFACE_RAISED};
     border-radius: 7px;
 }}
+/* A checkbox's box always shows, outlined and filled (the native one blends
+   into the dark background). Checked adds a tick (assets/checkmark.svg);
+   the outline turns orange only while hovered. */
+QCheckBox::indicator {{
+    width: 14px;
+    height: 14px;
+    background: {SURFACE_RAISED};
+    border: 2px solid {TEXT_MUTED};
+    border-radius: 3px;
+}}
+QCheckBox::indicator:hover {{
+    border-color: {ACCENT};
+}}
+QCheckBox::indicator:checked {{
+    image: url("{_asset_path(CHECKMARK_FILE_NAME).as_posix()}");
+}}
+QCheckBox::indicator:disabled {{
+    background: {SURFACE};
+    border-color: {TEXT_FAINT};
+}}
 
 QMenuBar {{
     background: {SURFACE};
@@ -324,13 +345,18 @@ def _palette():
     return palette
 
 
-def app_icon_path():
-    """The app's icon file. In a packaged exe it's bundled under
+def _asset_path(file_name):
+    """A file in assets/. In a packaged exe it's bundled under
     sys._MEIPASS; running from source, assets/ sits at the repo root,
     beside src/."""
     bundle_root = getattr(sys, "_MEIPASS", None)
     root = Path(bundle_root) if bundle_root else Path(__file__).resolve().parents[3]
-    return root / "assets" / APP_ICON_FILE_NAME
+    return root / "assets" / file_name
+
+
+def app_icon_path():
+    """The app's icon file (see _asset_path)."""
+    return _asset_path(APP_ICON_FILE_NAME)
 
 
 def app_icon():

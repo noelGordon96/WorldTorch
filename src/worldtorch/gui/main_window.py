@@ -1,10 +1,10 @@
 """The launcher's main window: pick a shared world, then play it.
 
 Top: the app's name, Settings, Add world, and the player's default name
-(click to change it). Settings holds App settings (settings_windows.py: the
+(click it to open App settings). Settings holds App settings (settings_windows.py: the
 default player name, silent update, the game launch timeout, the install and
-settings folders, the log file, the version, and Uninstall, grayed out until
-the uninstall flow is built) and Groups: each group, opening its settings
+settings folders, the log file, the version, and Uninstall, which closes
+WorldTorch and opens the uninstaller) and Groups: each group, opening its settings
 window (its name, renamed for everyone, its nickname on this PC, the
 player's name in it, and its folder: change it, open it, or forget the group
 on this PC), then a divider, then Create new group and Join a group (one a
@@ -456,9 +456,9 @@ class MainWindow(QMainWindow):
         top_layout.addSpacing(8)
         self.player_button = QPushButton()
         self.player_button.setObjectName("chipButton")
-        self.player_button.setToolTip("Change your default player name (each group can have its own, in its "
-                                      "settings)")
-        self.player_button.clicked.connect(self.rename_player)
+        self.player_button.setToolTip("Open App settings, where your default player name is (each group can have "
+                                      "its own, in its settings)")
+        self.player_button.clicked.connect(lambda: self.open_app_settings())  # clicked passes checked: dropped
         top_layout.addWidget(self.player_button)
 
         # Left: the world cards.
@@ -1264,17 +1264,44 @@ class MainWindow(QMainWindow):
     def open_app_settings(self):
         """Settings > App settings: the default player name, silent update,
         the game launch timeout, the install and settings folders, the log
-        file, the version, and Uninstall (grayed out for now)."""
+        file, the version, and Uninstall (only for the installed app:
+        start_uninstall)."""
         try:
             silent, minutes = silent_update(), game_start_timeout_minutes()
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "App settings", f"Couldn't read the settings: {error}")
             return
         current = AppSettings(self.identity.player_name, silent, minutes, __version__, installation.install_folder(),
-                              app_home_folder(), app_log_path())
+                              app_home_folder(), app_log_path(), uninstall_available=installation.is_installed_copy())
         dialog = AppSettingsDialog(self, current, open_path=self._open_folder)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.apply_app_settings(current, dialog.chosen())
+        elif dialog.uninstall_requested:
+            self.start_uninstall()
+
+    def start_uninstall(self):
+        """App settings > Uninstall: open the uninstaller (installation.
+        uninstaller_executable, refreshed first) and close WorldTorch, since
+        it can't be removed while it runs. The uninstaller waits for it to
+        close, then does its own checks. Not while a session or world task
+        runs. Returns True if the uninstaller was started."""
+        if self.phase != IDLE or self.tasks_busy_with_world():
+            QMessageBox.information(self, "Uninstall", "Uninstall once the launcher is done with what it's doing (a "
+                                    "session, or setting up a world).")
+            return False
+        uninstaller = installation.uninstaller_executable()
+        if not installation.refresh_uninstaller():
+            QMessageBox.warning(self, "Uninstall", f"Couldn't set up the uninstaller at {uninstaller}.")
+            return False
+        try:
+            installation.launch(uninstaller, ["--from-app"])
+        except OSError as error:
+            QMessageBox.warning(self, "Uninstall", f"Couldn't open the uninstaller: {error}")
+            return False
+        self.log("Closing WorldTorch to uninstall it.")
+        self._shut_down()
+        QApplication.quit()
+        return True
 
     def apply_app_settings(self, current, chosen):
         """Save what changed between the App settings as they were (current)
@@ -1503,14 +1530,9 @@ class MainWindow(QMainWindow):
         self.refresh()
         return True
 
-    def rename_player(self, name=None):
-        """Change the player's default name (asks for it unless name is
-        given): their name in every group without one of its own."""
-        if name is None:
-            name, accepted = QInputDialog.getText(self, "Player name", "Your default player name:",
-                                                  text=self.identity.player_name)
-            if not accepted:
-                return
+    def rename_player(self, name):
+        """Change the player's default name (from App settings): their name
+        in every group without one of its own."""
         if not name.strip() or name.strip() == self.identity.player_name:
             return
         if self.phase != IDLE:

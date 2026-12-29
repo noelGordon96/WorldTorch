@@ -1067,6 +1067,7 @@ class WindowSmokeTests(LocalSetupTestCase):
         self.assertEqual(load_groups()[1], SharedGroup("Work Friends", friends))
 
     def test_the_settings_windows_show_and_collect_the_settings(self):
+        from PySide6.QtWidgets import QDialog
         from worldtorch.app_config import SharedGroup, game_start_timeout_minutes, silent_update
         from worldtorch.gui.main_window import MainWindow
         from worldtorch.gui.settings_windows import AppSettings, AppSettingsDialog, GroupSettingsDialog
@@ -1075,13 +1076,16 @@ class WindowSmokeTests(LocalSetupTestCase):
         identity = create_identity("Noel")
         window = MainWindow(identity, auto_refresh=False, groups=[])
         self.addCleanup(window.deleteLater)
+        with mock.patch.object(window, "open_app_settings") as open_app_settings:
+            window.player_button.click()  # the name at the top is a shortcut to App settings
+        open_app_settings.assert_called_once_with()
 
         current = AppSettings("Noel", True, 2, "0.2.0.dev2", self.root / "not installed", self.root,
                               self.root / "worldtorch.log")
         opened = []
         dialog = AppSettingsDialog(None, current, open_path=opened.append)
         self.addCleanup(dialog.deleteLater)
-        self.assertFalse(dialog.uninstall_button.isEnabled())  # until the uninstall flow is built
+        self.assertFalse(dialog.uninstall_button.isEnabled())  # running from source: nothing to uninstall
         self.assertFalse(dialog.install_folder_button.isEnabled())  # not installed here
         self.assertFalse(dialog.log_button.isEnabled())  # no log file yet
         dialog.settings_folder_button.click()
@@ -1096,6 +1100,15 @@ class WindowSmokeTests(LocalSetupTestCase):
         self.assertEqual(game_start_timeout_minutes(), 5)
         self.assertEqual(window.identity.player_name, "Noel B")
         self.assertIn("Noel B", window.player_button.text())
+
+        installed = AppSettings("Noel", True, 2, "0.2.0.dev3", self.root, self.root, self.root / "worldtorch.log",
+                                uninstall_available=True)
+        dialog = AppSettingsDialog(None, installed, open_path=opened.append)
+        self.addCleanup(dialog.deleteLater)
+        self.assertTrue(dialog.uninstall_button.isEnabled())
+        dialog.uninstall_button.click()  # closes the window and leaves it to the main window
+        self.assertTrue(dialog.uninstall_requested)
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
 
         old = prepare_shared_root(self.root / "WorldTorch (Old)", "Old")
         group = SharedGroup("Old", old, player_name="Noel O")

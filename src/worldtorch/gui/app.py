@@ -11,6 +11,11 @@ PC, or not now; never dropped without asking), then shows the main window
 plays it if it's free, wherever its folder is now in the player's groups.
 --world does the same for the world in that folder; desktop shortcuts made
 before world IDs use it.
+
+Run as the uninstaller ("Uninstall WorldTorch.exe", the copy of the app kept
+next to it; or with --uninstall), it opens only the uninstall windows
+(uninstall_window.py). The installed copy keeps that copy in step each time
+it starts (installation.refresh_uninstaller).
 """
 
 import argparse
@@ -29,6 +34,7 @@ from ..shortcuts import ShortcutError, create_start_menu_shortcut
 from .main_window import APPLICATION_NAME, MainWindow
 from .setup_dialogs import ask_first_group, ask_player_name
 from .theme import apply_theme
+from .uninstall_window import run_uninstaller
 
 
 def parse_arguments(argv):
@@ -38,6 +44,10 @@ def parse_arguments(argv):
     chosen_world.add_argument("--world-id", metavar="ID",
                               help="open straight to the shared world with this ID and play it")
     chosen_world.add_argument("--world", metavar="FOLDER", help="open straight to this shared world and play it")
+    parser.add_argument("--uninstall", action="store_true",
+                        help="open the uninstaller (what Uninstall WorldTorch.exe does)")
+    parser.add_argument("--from-app", action="store_true",
+                        help="with the uninstaller: started by the app's Uninstall button, so wait for it to close")
     return parser.parse_args(argv)
 
 
@@ -215,8 +225,12 @@ def main(argv=None):
     application.setQuitOnLastWindowClosed(False)
     apply_theme(application)
 
+    if installation.is_uninstaller() or arguments.uninstall:
+        return run_uninstaller(from_app=arguments.from_app)
     if install_if_needed(argv):
         return 0
+    if installation.is_installed_copy():
+        installation.refresh_uninstaller()  # in step after an install or update
     try:
         identity = load_identity()
     except (OSError, ValueError, KeyError) as error:

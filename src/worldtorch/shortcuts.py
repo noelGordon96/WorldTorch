@@ -1,5 +1,6 @@
 """Desktop shortcuts that open the launcher straight to one shared world,
-and the installed app's Start menu shortcut.
+and the installed app's Start menu shortcut. find_shortcuts_to finds them
+again (by the exe they open), for the uninstaller to remove.
 
 A shortcut runs the launcher with --world-id <world ID>, which skips the
 world picker and starts playing that world. The world is found by its ID in
@@ -36,6 +37,22 @@ if ($env:OGS_SHORTCUT_ICON) { $shortcut.IconLocation = $env:OGS_SHORTCUT_ICON }
 $shortcut.Save()
 Write-Output $path
 """
+
+_FIND_SHORTCUTS_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject WScript.Shell
+foreach ($name in $env:OGS_SHORTCUT_SPECIAL_FOLDERS.Split(';')) {
+    $folder = [Environment]::GetFolderPath($name)
+    if (-not $folder -or -not (Test-Path -LiteralPath $folder)) { continue }
+    foreach ($file in Get-ChildItem -LiteralPath $folder -Filter '*.lnk' -File) {
+        try { $target = $shell.CreateShortcut($file.FullName).TargetPath } catch { continue }
+        if ($target -and ($target -ieq $env:OGS_SHORTCUT_TARGET)) { Write-Output $file.FullName }
+    }
+}
+"""
+
+# Where the app makes shortcuts: world shortcuts on the desktop, its own in the Start menu.
+APP_SHORTCUT_SPECIAL_FOLDERS = ("Desktop", "Programs")
 
 
 class ShortcutError(Exception):
@@ -76,6 +93,35 @@ def create_start_menu_shortcut(executable):
     executable = Path(executable)
     return _create_shortcut("Programs", "WorldTorch.lnk", executable, "", executable.parent,
                             "WorldTorch launcher", None)
+
+
+def find_shortcuts_to(executable, special_folders=APP_SHORTCUT_SPECIAL_FOLDERS):
+    """The .lnk files directly in these special folders (the desktop and the
+    Start menu's Programs, by default) that open executable: the shortcuts
+    the app made, world shortcuts and its Start menu entry. Returns a list
+    of Paths; raises ShortcutError if they can't be looked for."""
+    environment = dict(os.environ)
+    environment.update({
+        "OGS_SHORTCUT_SPECIAL_FOLDERS": ";".join(special_folders),
+        "OGS_SHORTCUT_TARGET": str(executable),
+    })
+    completed = _run_powershell(_FIND_SHORTCUTS_SCRIPT, environment, "look for the app's shortcuts")
+    return [Path(line.strip()) for line in completed.stdout.splitlines() if line.strip()]
+
+
+def _run_powershell(script, environment, doing):
+    try:
+        completed = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+            env=environment, capture_output=True, text=True, timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ShortcutError(f"Couldn't run PowerShell to {doing}: {error}") from error
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip() or f"exit code {completed.returncode}"
+        raise ShortcutError(f"Couldn't {doing}: {detail}")
+    return completed
 
 
 def _create_shortcut(special_folder, file_name, target, arguments, working_folder, description, icon_file):
