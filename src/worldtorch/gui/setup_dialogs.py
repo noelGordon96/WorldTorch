@@ -69,7 +69,7 @@ def world_folder_name(world_name):
 
 
 def _name_taken(name, groups):
-    return any(group.name.casefold() == name.strip().casefold() for group in groups)
+    return any(group.display_name.casefold() == name.strip().casefold() for group in groups)
 
 
 class NewGroupDialog(QDialog):
@@ -193,9 +193,10 @@ def shared_group_from_folder(folder, existing_groups=()):
 
 
 def ask_shared_group(parent=None, existing_groups=()):
-    """Add a group a friend shared: pick its folder. If its name clashes
-    with one of the player's groups, ask what to call it on this PC.
-    Returns the SharedGroup, or None if the player cancelled."""
+    """Join a group a friend shared: pick its folder. If its name clashes
+    with what one of the player's groups is called, ask what to call it on
+    this PC (its nickname). Returns the SharedGroup, or None if the player
+    cancelled."""
     start = str(default_shared_parent_folder())
     while True:
         chosen = QFileDialog.getExistingDirectory(
@@ -218,7 +219,7 @@ def ask_shared_group(parent=None, existing_groups=()):
             name = name.strip()
             if not name:
                 name = group.name
-        return SharedGroup(name, group.path)
+        return SharedGroup(group.name, group.path, nickname=name if name != group.name else "")
 
 
 def ask_first_group(parent=None):
@@ -232,7 +233,7 @@ def ask_first_group(parent=None):
         box.setInformativeText(
             "A group is the friends you share worlds with. Each group has its own shared folder, WorldTorch "
             "(group name), and only sees its own worlds. You can belong to several groups; add more later from "
-            "the Groups menu.\n\nIf a friend already shared their group's folder with you, add it to your OneDrive "
+            "Settings > Groups.\n\nIf a friend already shared their group's folder with you, add it to your OneDrive "
             "first (Add shortcut to My files).")
         create_button = box.addButton("Create a group", QMessageBox.ButtonRole.AcceptRole)
         add_button = box.addButton("Add a shared group", QMessageBox.ButtonRole.ActionRole)
@@ -360,7 +361,7 @@ class CreatePage(QWizardPage):
         self.setSubTitle("Pick the group and the game; the launcher knows how the game saves.")
         self.group_combo = QComboBox()
         for group in self.groups:
-            self.group_combo.addItem(group.name, str(group.path))
+            self.group_combo.addItem(group.display_name, str(group.path))
         self.group_combo.setEnabled(len(self.groups) > 1)
         self.profiles = _profile_choices()
         self.game_combo = QComboBox()
@@ -486,7 +487,7 @@ class CreatePage(QWizardPage):
 
     def _show_result(self):
         folder = self.target_folder()
-        group_note = f" Only the group \"{self.group.name}\" sees it." if self.group is not None else ""
+        group_note = f" Only the group \"{self.group.display_name}\" sees it." if self.group is not None else ""
         if folder is None:
             self.result_label.setText("")
         elif self.importing():

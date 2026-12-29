@@ -1,8 +1,15 @@
 """The launcher's main window: pick a shared world, then play it.
 
-Top: the app's name, Groups (each group: open its shared folder, rename it
-(optionally its folder too), or forget it on this PC; set up a new group, or add one a friend shared), Add world,
-and the player's name (click to change it).
+Top: the app's name, Settings, Add world, and the player's default name
+(click to change it). Settings holds App settings (settings_windows.py: the
+default player name, silent update, the game launch timeout, the install and
+settings folders, the log file, the version, and Uninstall, grayed out until
+the uninstall flow is built) and Groups: each group, opening its settings
+window (its name, renamed for everyone, its nickname on this PC, the
+player's name in it, and its folder: change it, open it, or forget the group
+on this PC), then a divider, then Create new group and Join a group (one a
+friend shared). A group's own player name is the one its claims and logs
+carry (identity.identity_for_world).
 Left: a card for each shared world in all the player's groups together, each
 group's worlds coming from its own shared folder (shared root), with who has
 it and, at the bottom, the group's name (two groups can have worlds with the
@@ -22,7 +29,8 @@ Play and Resume keep the window up while the world is taken and copied in,
 with a progress bar under the actions, and the world's card shows each step
 (Starting, Playing, Putting back, Syncing). Once the game is seen running,
 the window hides to the system tray, which shows the app is running. If the
-game isn't seen within 2 minutes, the window comes back and offers to put the
+game isn't seen within the game launch timeout (2 minutes unless changed in
+App settings), the window comes back and offers to put the
 world back. When the game closes, the window comes back and shows the world
 being put back, then Syncing (yellow) while the sync service uploads it,
 then Ready. If the upload isn't done when the world is released, the card
@@ -59,13 +67,15 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__, installation, updater
-from ..activity_log import log_line
+from ..activity_log import app_log_path, log_line
 from ..app_config import (
-    SharedGroup, add_group, game_save_folder, move_group_folder, remove_group, rename_group, silent_update,
+    DEFAULT_GAME_START_TIMEOUT_MINUTES, SharedGroup, add_group, app_home_folder, game_save_folder,
+    game_start_timeout_minutes, move_group_folder, remove_group, rename_group, same_folder,
+    set_game_start_timeout_minutes, set_group_nickname, set_group_player_name, set_silent_update, silent_update,
 )
 from ..claims import STALE_AFTER_SECONDS
 from ..game import find_game_processes, launch_game
-from ..identity import rename_player
+from ..identity import identity_for_world, rename_player
 from ..lock import LockOutcome, clear_maintenance, set_maintenance
 from ..saves import SaveError, read_snapshot
 from ..session import PlaySession, SessionError, SessionTimings
@@ -77,6 +87,7 @@ from ..shortcuts import ShortcutError, create_desktop_shortcut
 from ..storage import FileSyncState, get_provider
 from . import theme
 from .artwork import GameIcons, GamePictures
+from .settings_windows import AppSettings, AppSettingsDialog, GroupSettingsDialog
 from .setup_dialogs import AddWorldWizard, ask_new_group, ask_save_folder, ask_shared_group, carry_out_add_world
 from .tasks import LineReporter, TaskRunner
 from .widgets import STATUS_PILLS, CardEntry, HeroBanner, WorldCardList
@@ -86,53 +97,44 @@ from .world_status import (
 )
 
 RENAME_FOR_EVERYONE = "rename for everyone"
-RENAME_ON_THIS_PC_ONLY = "rename on this PC only"
 
 
 def ask_about_renaming_group_folder(parent, group, new_name, new_folder_name):
-    """When a group is renamed: rename it for everyone (the name in its
-    shared folder's marker file, and the folder renamed to new_folder_name
-    to match), or only on this PC? If the folder's name changes, with a
-    warning that every other member has to reconnect theirs. Returns
-    RENAME_FOR_EVERYONE, RENAME_ON_THIS_PC_ONLY, or None if
-    cancelled."""
+    """When a group is renamed (for everyone: the name goes into its shared
+    folder's marker file, and the folder is renamed to new_folder_name to
+    match), confirm it. If the folder's name changes, with a warning that
+    every other member has to reconnect theirs. To call the group something
+    else on this PC only, it gets a nickname instead (Group settings).
+    Returns RENAME_FOR_EVERYONE, or None if cancelled."""
     folder_changes = group.path.name != new_folder_name
     box = QMessageBox(parent)
     box.setWindowTitle("Rename group")
     box.setIcon(QMessageBox.Icon.Warning if folder_changes else QMessageBox.Icon.Question)
-    box.setText(f"Rename the group to \"{new_name}\" for everyone, or only on this PC?")
+    box.setText(f"Rename the group to \"{new_name}\" for everyone?")
     if folder_changes:
-        everyone = (f"For everyone: the new name goes into the group's shared folder, and the folder is renamed "
-                    f"from \"{group.path.name}\" to \"{new_folder_name}\" to match.\n\n"
+        everyone = (f"The new name goes into the group's shared folder, and the folder is renamed from "
+                    f"\"{group.path.name}\" to \"{new_folder_name}\" to match.\n\n"
                     "Warning: every other member of the group will need to reconnect theirs. Their app will say the "
                     "group's folder is missing; they pick Find it... and choose the renamed folder. Desktop "
                     "shortcuts to the group's worlds need making again, and nobody can have one of its worlds "
                     "while the folder is renamed.")
     else:
-        everyone = (f"For everyone: the new name goes into the group's shared folder. The folder is already named "
+        everyone = (f"The new name goes into the group's shared folder. The folder is already named "
                     f"\"{new_folder_name}\", so nobody needs to reconnect.")
     box.setInformativeText(
-        f"{everyone}\n\nOnly on this PC: the group is called \"{new_name}\" here, and nothing changes for anyone "
-        "else.")
+        f"{everyone}\n\nTo call the group something else on this PC only, give it a local nickname instead.")
     folder_button = box.addButton("Rename for everyone", QMessageBox.ButtonRole.AcceptRole)
-    only_here_button = box.addButton("Only on this PC", QMessageBox.ButtonRole.ActionRole)
     cancel_button = box.addButton(QMessageBox.StandardButton.Cancel)
-    box.setDefaultButton(only_here_button)
+    box.setDefaultButton(cancel_button)
     box.setEscapeButton(cancel_button)
     box.exec()
-    clicked = box.clickedButton()
-    if clicked is folder_button:
-        return RENAME_FOR_EVERYONE
-    if clicked is only_here_button:
-        return RENAME_ON_THIS_PC_ONLY
-    return None
+    return RENAME_FOR_EVERYONE if box.clickedButton() is folder_button else None
 
 
 REFRESH_INTERVAL_MILLISECONDS = 15_000
 ACTIVITY_LOG_HEIGHT = 170
-# How long the window waits for the game to start before offering to put the world back
-# (Steam hanging, a failed launch). Launch times differ between PCs; this is a safe pick.
-GAME_START_TIMEOUT_SECONDS = 120
+# How long the window waits for the game to start is the game launch timeout in App settings
+# (app_config.game_start_timeout_minutes).
 GAME_START_POLL_MILLISECONDS = 2000  # while that offer is up, how often to look for the game again
 
 ACTION_LABELS = {
@@ -341,6 +343,8 @@ class MainWindow(QMainWindow):
         # Worlds this player's session put back early (the game loaded a different world): world folder (lower
         # case) -> why. Its card says so while it stays free, until the next session of it starts.
         self._put_back_early_reasons = {}
+        # The game launch timeout of the running session (App settings), read as each session starts.
+        self._game_start_timeout_minutes = DEFAULT_GAME_START_TIMEOUT_MINUTES
         # Which build, for whoever reads the log file later.
         log_line(f"{APPLICATION_NAME} {__version__} started (player {self.identity.player_name}).")
 
@@ -431,14 +435,18 @@ class MainWindow(QMainWindow):
         self.session_chip.hide()
         top_layout.addWidget(self.session_chip)
         top_layout.addSpacing(8)
-        self.groups_button = QPushButton("Groups")  # Qt adds the menu's arrow
-        self.groups_button.setObjectName("chipButton")
-        self.groups_button.setToolTip("Set up a new group, add one a friend shared with you, rename one, or "
-                                      "forget one on this PC.")
-        self.groups_menu = QMenu(self)
+        self.settings_button = QPushButton("Settings")  # Qt adds the menu's arrow
+        self.settings_button.setObjectName("chipButton")
+        self.settings_button.setToolTip("App settings, and your groups: each group's settings, creating a new "
+                                        "group, or joining one a friend shared with you.")
+        self.settings_menu = QMenu(self)
+        self.settings_menu.addAction("App settings...", self.open_app_settings)
+        self.groups_menu = self.settings_menu.addMenu("Groups")
+        self.groups_menu.setToolTipsVisible(True)
         self.groups_menu.aboutToShow.connect(self._fill_groups_menu)
-        self.groups_button.setMenu(self.groups_menu)
-        top_layout.addWidget(self.groups_button)
+        self._fill_groups_menu()
+        self.settings_button.setMenu(self.settings_menu)
+        top_layout.addWidget(self.settings_button)
         top_layout.addSpacing(8)
         add_button = QPushButton("+  Add world")
         add_button.setObjectName("accentOutlineButton")
@@ -448,7 +456,8 @@ class MainWindow(QMainWindow):
         top_layout.addSpacing(8)
         self.player_button = QPushButton()
         self.player_button.setObjectName("chipButton")
-        self.player_button.setToolTip("Change your player name")
+        self.player_button.setToolTip("Change your default player name (each group can have its own, in its "
+                                      "settings)")
         self.player_button.clicked.connect(self.rename_player)
         top_layout.addWidget(self.player_button)
 
@@ -586,8 +595,12 @@ class MainWindow(QMainWindow):
         """A line for the activity log, also kept in the app log file (tagged
         with the world, and copied into this player's log for its group, if
         it's about one; see activity_log.py)."""
-        log_line(text, world, self.identity)
+        log_line(text, world, self._identity_for(world) if world is not None else self.identity)
         self._show_line(text)
+
+    def _identity_for(self, world):
+        """The player as they are in the world's group: the group's own name for them, or their default name."""
+        return identity_for_world(self.identity, world.folder, self.groups or [])
 
     def _show_line(self, text):
         """Show a line in the activity log without writing it to a log file
@@ -613,7 +626,8 @@ class MainWindow(QMainWindow):
 
         def read_all():
             # All groups' worlds together, by world name, then group.
-            found = [(folder, group.name) for group in groups or [] for folder in find_world_folders(group.path)]
+            found = [(folder, group.display_name) for group in groups or []
+                     for folder in find_world_folders(group.path)]
             found.sort(key=lambda pair: (pair[0].name.lower(), pair[1].lower()))
             statuses = combine_duplicate_copies(
                 [reader.read(folder, identity, time.monotonic()) for folder, _group in found])
@@ -768,9 +782,9 @@ class MainWindow(QMainWindow):
                 self.summary_label.setText("Add world sets up a new shared world in one of your groups. Worlds "
                                            "friends set up show here by themselves.")
                 self.details_label.setText("Each group's shared worlds live in its own OneDrive folder that its "
-                                           "friends sync; use Groups to set up a new group or add one a friend "
-                                           "shared. Whoever plays takes the world, and it's put back when they're "
-                                           "done.")
+                                           "friends sync; use Settings > Groups to create a new group or join one "
+                                           "a friend shared. Whoever plays takes the world, and it's put back when "
+                                           "they're done.")
             return
         # Keep the card's pill in step with the session phase.
         row = self.world_list.currentRow()
@@ -847,9 +861,13 @@ class MainWindow(QMainWindow):
         if save_folder is None:
             raise SessionError(f"The launcher needs to know where {profile.display_name} saves on this PC before "
                                f"it can copy \"{world.world_name}\" in.")
-        return PlaySession(world, self.identity, get_provider(world.storage_provider), status.profile,
-                           save_folder, report=self.session_reporter,
-                           session_timings=SessionTimings(game_start_timeout_seconds=GAME_START_TIMEOUT_SECONDS))
+        try:
+            self._game_start_timeout_minutes = game_start_timeout_minutes()
+        except (OSError, ValueError):
+            self._game_start_timeout_minutes = DEFAULT_GAME_START_TIMEOUT_MINUTES
+        timings = SessionTimings(game_start_timeout_seconds=self._game_start_timeout_minutes * 60)
+        return PlaySession(world, self._identity_for(world), get_provider(world.storage_provider), status.profile,
+                           save_folder, report=self.session_reporter, session_timings=timings)
 
     def _set_phase(self, phase):
         self.phase = phase
@@ -972,7 +990,7 @@ class MainWindow(QMainWindow):
         self._set_phase(PUT_BACK_EARLY)
 
     def _ask_about_slow_game_start(self, question):
-        """The game wasn't seen within GAME_START_TIMEOUT_SECONDS (Steam
+        """The game wasn't seen within the game launch timeout (Steam
         hangs, the launch failed): bring the window back and offer to put the
         world back, so it isn't left held with nothing running, or to keep
         waiting. If the game turns up while this is asked, it keeps waiting
@@ -985,7 +1003,8 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setWindowTitle(APPLICATION_NAME)
         box.setIcon(QMessageBox.Icon.Question)
-        box.setText(f"{game} hasn't started after {round(GAME_START_TIMEOUT_SECONDS / 60)} minutes.")
+        minutes = self._game_start_timeout_minutes
+        box.setText(f"{game} hasn't started after {minutes} minute{'s' if minutes != 1 else ''}.")
         box.setInformativeText("If Steam is stuck or the game failed to start, put the world back so it isn't "
                                "left held with nothing running. If it's still loading, keep waiting.")
         put_back_button = box.addButton("Put the world back", QMessageBox.ButtonRole.DestructiveRole)
@@ -1146,7 +1165,7 @@ class MainWindow(QMainWindow):
             "What's going on (shown to the other players)?")
         if not accepted or not note.strip():
             return
-        world, identity = status.world, self.identity
+        world, identity = status.world, self._identity_for(status.world)
         self._set_world_task_running(True)
         self.log("Setting maintenance...", world)
 
@@ -1165,7 +1184,7 @@ class MainWindow(QMainWindow):
         self.tasks.run(work, done, lambda error: self._world_task_failed(error, "Maintenance", world))
 
     def clear_maintenance(self, status):
-        world, identity = status.world, self.identity
+        world, identity = status.world, self._identity_for(status.world)
         self._set_world_task_running(True)
         self.log("Clearing maintenance...", world)
 
@@ -1213,14 +1232,14 @@ class MainWindow(QMainWindow):
 
     def add_world(self):
         if self.groups is not None and not self.groups:
-            QMessageBox.information(self, "Add world", "A shared world lives in a group's shared folder. Set up a "
-                                    "group first, or add one a friend shared with you (Groups).")
+            QMessageBox.information(self, "Add world", "A shared world lives in a group's shared folder. Create a "
+                                    "group first, or join one a friend shared with you (Settings > Groups).")
             return
         wizard = AddWorldWizard(self, groups=self.groups)
         if wizard.exec() != QDialog.DialogCode.Accepted:
             return
         request = wizard.request()
-        identity = self.identity
+        identity = identity_for_world(self.identity, request.folder, self.groups or [])  # importing claims it
         self._set_world_task_running(True)
 
         def done(world):
@@ -1240,28 +1259,130 @@ class MainWindow(QMainWindow):
 
         self.tasks.run(lambda: carry_out_add_world(request, identity, self.reporter), done, failed)
 
-    # --- Groups --------------------------------------------------------------------------
+    # --- Settings ------------------------------------------------------------------------
+
+    def open_app_settings(self):
+        """Settings > App settings: the default player name, silent update,
+        the game launch timeout, the install and settings folders, the log
+        file, the version, and Uninstall (grayed out for now)."""
+        try:
+            silent, minutes = silent_update(), game_start_timeout_minutes()
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "App settings", f"Couldn't read the settings: {error}")
+            return
+        current = AppSettings(self.identity.player_name, silent, minutes, __version__, installation.install_folder(),
+                              app_home_folder(), app_log_path())
+        dialog = AppSettingsDialog(self, current, open_path=self._open_folder)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.apply_app_settings(current, dialog.chosen())
+
+    def apply_app_settings(self, current, chosen):
+        """Save what changed between the App settings as they were (current)
+        and as the player left them (chosen)."""
+        try:
+            if chosen.silent_update != current.silent_update:
+                set_silent_update(chosen.silent_update)
+                self.log("Updates now install without asking." if chosen.silent_update
+                         else "You're now asked before each update is downloaded.")
+            if chosen.game_start_timeout_minutes != current.game_start_timeout_minutes:
+                set_game_start_timeout_minutes(chosen.game_start_timeout_minutes)
+                self.log(f"The game launch timeout is now {chosen.game_start_timeout_minutes} minutes (from the "
+                         "next session).")
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "App settings", f"Couldn't save the settings: {error}")
+            return
+        if chosen.default_player_name != current.default_player_name:
+            self.rename_player(chosen.default_player_name)
 
     def _fill_groups_menu(self):
-        """The Groups menu: each group (a submenu to open its shared folder, or
-        rename it, or forget it on this PC), then New group and Add a shared group."""
+        """Settings > Groups: each group (opening its settings window), then a
+        divider, then Create new group and Join a group."""
         menu = self.groups_menu
         menu.clear()
         for group in self.groups or []:
             missing = "" if group.path.is_dir() else "  (folder not found)"
-            submenu = menu.addMenu(f"{group.name}{missing}")
-            submenu.setToolTip(str(group.path))
-            submenu.setToolTipsVisible(True)
-            open_action = submenu.addAction("Open its shared folder",
-                                            lambda folder=group.path: self._open_folder(folder))
-            open_action.setToolTip(str(group.path))
-            open_action.setEnabled(not missing)
-            submenu.addAction("Rename this group...", lambda chosen=group: self.rename_group(chosen))
-            submenu.addAction("Forget this group on this PC...", lambda chosen=group: self.forget_group(chosen))
+            action = menu.addAction(f"{group.display_name}{missing}",
+                                    lambda folder=group.path: self.open_group_settings(self._group_at(folder)))
+            action.setToolTip(str(group.path))
         if self.groups:
             menu.addSeparator()
-        menu.addAction("New group...", self.new_group)
-        menu.addAction("Add a shared group...", self.add_shared_group)
+        menu.addAction("Create new group...", self.new_group)
+        menu.addAction("Join a group...", self.add_shared_group)
+
+    def _group_at(self, folder):
+        """The player's group whose shared folder is folder, as it is now (None if there's none)."""
+        return next((group for group in self.groups or [] if same_folder(group.path, folder)), None)
+
+    def open_group_settings(self, group):
+        """A group's settings window: its name (for everyone), nickname,
+        the player's name in it, and its folder (change it, open it), or
+        forget it on this PC."""
+        if group is None:
+            return
+        dialog = GroupSettingsDialog(self, group, read_group_name(group.path) or group.name, self.identity.player_name,
+                                     change_folder=self.change_group_folder, forget=self.forget_group,
+                                     open_path=self._open_folder)
+        if dialog.exec() == QDialog.DialogCode.Accepted and not dialog.forgotten:
+            self.apply_group_settings(dialog.group, dialog.group_name, *dialog.chosen())
+
+    def apply_group_settings(self, group, current_name, name, nickname, player_name):
+        """Save what changed in a group's settings: its nickname and the
+        player's name in it (on this PC), then its name, if it's not
+        current_name any more (for everyone: rename_group). Returns True if
+        anything changed."""
+        changed = False
+        if nickname != group.nickname:
+            try:
+                self.groups = set_group_nickname(group.path, nickname)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "Group settings", f"Couldn't change the nickname: {error}")
+                return changed
+            self.log(f"The group \"{group.name}\" is called \"{nickname}\" on this PC." if nickname
+                     else f"The group \"{group.name}\" is called by its name again on this PC.")
+            group, changed = self._group_at(group.path), True
+        if player_name != group.player_name:
+            if self.phase != IDLE:
+                QMessageBox.information(self, "Group settings", "Change your name in a group after this session.")
+            else:
+                try:
+                    self.groups = set_group_player_name(group.path, player_name)
+                except (OSError, ValueError) as error:
+                    QMessageBox.warning(self, "Group settings", f"Couldn't change your name in the group: {error}")
+                    return changed
+                shown = player_name or f"{self.identity.player_name} (your default name)"
+                self.log(f"Your name in the group \"{group.display_name}\" is now {shown}. Others see it from your "
+                         "next claim in its worlds.")
+                group, changed = self._group_at(group.path), True
+        if name != current_name:
+            changed = self.rename_group(group, name) or changed
+        if changed:
+            self.refresh()
+        return changed
+
+    def change_group_folder(self, group):
+        """Point a group at where its shared folder is now (the player picks
+        it, as when it's missing at startup: app.pick_moved_group_folder).
+        Returns the group at its new folder, or None if nothing changed. Not
+        while a session or world task runs."""
+        if self.phase != IDLE or self.tasks_busy_with_world():
+            QMessageBox.information(self, "Group folder", "Change a group's folder once the launcher is done with "
+                                    "what it's doing (a session, or setting up a world).")
+            return None
+        from .app import pick_moved_group_folder  # imported here: app imports this module
+        others = [other for other in self.groups or [] if not same_folder(other.path, group.path)]
+        found = pick_moved_group_folder(group, others, parent=self)
+        if found is None or same_folder(found.path, group.path):
+            return None
+        try:
+            self.groups = move_group_folder(group.path, found.path)
+            if found.name != group.name:
+                self.groups = rename_group(found.path, found.name)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "Group folder", f"Couldn't change the group's folder: {error}")
+            return None
+        self.log(f"The group \"{found.display_name}\" now uses the shared folder {found.path}.")
+        self.refresh()
+        return self._group_at(found.path)
 
     def _open_folder(self, folder):
         try:
@@ -1270,64 +1391,69 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Open folder", f"Couldn't open {folder}: {error}")
 
     def new_group(self):
-        """Set up a new group: its name and where its shared folder goes."""
-        self._keep_group(ask_new_group(self, self.groups or []), "Set up the group")
+        """Create a new group: its name and where its shared folder goes."""
+        self._keep_group(ask_new_group(self, self.groups or []), "Created the group")
 
     def add_shared_group(self):
-        """Add a group a friend shared: pick its folder."""
-        self._keep_group(ask_shared_group(self, self.groups or []), "Added the group")
+        """Join a group a friend shared: pick its folder."""
+        self._keep_group(ask_shared_group(self, self.groups or []), "Joined the group")
 
     def _keep_group(self, group, verb):
         if group is None:
             return
         try:
-            self.groups = add_group(group.name, group.path)
+            self.groups = add_group(group.name, group.path, group.nickname)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Groups", f"Couldn't save the group: {error}")
             return
-        self.log(f"{verb} \"{group.name}\" ({group.path}). Its worlds show here once its folder has synced.")
+        self.log(f"{verb} \"{group.display_name}\" ({group.path}). Its worlds show here once its folder has synced.")
         self.refresh()
 
     def rename_group(self, group, new_name=None):
-        """Rename a group (asks for the name unless new_name is given). When
-        its shared folder doesn't already carry the new name (in its marker
-        file and as WorldTorch (<new name>)), the player chooses to rename it
-        for everyone (rename_shared_root: the marker and the folder, after a
-        warning that every other member has to reconnect theirs if the folder
-        is renamed) or only on this PC (ask_about_renaming_group_folder).
-        Not while a session or world task runs. Returns True if anything
-        was renamed."""
+        """Rename a group for everyone (asks for the name unless new_name is
+        given): the name goes into its shared folder's marker file, and the
+        folder is renamed to WorldTorch (<new name>) to match
+        (rename_shared_root), once the player confirms, with a warning that
+        every other member has to reconnect theirs if the folder is renamed
+        (ask_about_renaming_group_folder). If the folder already carries the
+        name, only this PC's record of it changes. To call a group something
+        else on this PC only, it gets a nickname (apply_group_settings). Not
+        while a session or world task runs. Returns True if anything was
+        renamed."""
         if self.phase != IDLE or self.tasks_busy_with_world():
             QMessageBox.information(self, "Rename group", "Rename a group once the launcher is done with what it's "
                                     "doing (a session, or setting up a world).")
             return False
         if new_name is None:
-            new_name, accepted = QInputDialog.getText(self, "Rename group", "The group's name on this PC:",
-                                                      text=group.name)
+            new_name, accepted = QInputDialog.getText(self, "Rename group", "The group's name, for everyone:",
+                                                      text=read_group_name(group.path) or group.name)
             if not accepted:
                 return False
         new_name = new_name.strip()
         if not new_name:
             return False
-        if any(other.name.casefold() == new_name.casefold() and other.path != group.path
-               for other in self.groups or []):
+        if not group.nickname and any(other.display_name.casefold() == new_name.casefold()
+                                      and not same_folder(other.path, group.path) for other in self.groups or []):
             QMessageBox.warning(self, "Groups", f"Couldn't rename the group: you already have a group called "
-                                f"\"{new_name}\".")
+                                f"\"{new_name}\". Give one of them a nickname first.")
             return False
         try:
             new_folder_name = group_folder_name(new_name)
         except ValueError:
-            new_folder_name = None  # no folder can be named after it; the name alone can still change
-        choice = RENAME_ON_THIS_PC_ONLY
-        if new_folder_name and group.path.is_dir() and (group.path.name != new_folder_name
-                                                        or read_group_name(group.path) != new_name):
-            choice = ask_about_renaming_group_folder(self, group, new_name, new_folder_name)
-            if choice is None:
-                return False
-        if choice == RENAME_ON_THIS_PC_ONLY and new_name == group.name:
+            QMessageBox.warning(self, "Rename group", f"\"{new_name}\" can't be a folder's name, so the group can't "
+                                "be renamed to it. To call it that on this PC, give it a nickname instead.")
+            return False
+        if not group.path.is_dir():
+            QMessageBox.warning(self, "Rename group", f"The group's shared folder isn't at {group.path}, so it can't "
+                                "be renamed for everyone. Change its folder first.")
+            return False
+        renames_shared_folder = group.path.name != new_folder_name or read_group_name(group.path) != new_name
+        if not renames_shared_folder and new_name == group.name:
             return False
         folder = group.path
-        if choice == RENAME_FOR_EVERYONE:
+        if renames_shared_folder:
+            if ask_about_renaming_group_folder(self, group, new_name, new_folder_name) != RENAME_FOR_EVERYONE:
+                return False
             try:
                 folder = rename_shared_root(group.path, new_name)
                 self.groups = move_group_folder(group.path, folder)
@@ -1339,16 +1465,16 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Groups", f"Couldn't rename the group: {error}")
             return False
-        if choice == RENAME_FOR_EVERYONE and str(folder) != str(group.path):
+        if str(folder) != str(group.path):
             self.log(f"Renamed the group \"{group.name}\" to \"{new_name}\" for everyone, and its shared folder to "
                      f"{folder}. Every other member needs to reconnect theirs: when their app says the folder is "
                      "missing, they pick Find it... and choose the renamed folder.")
-        elif choice == RENAME_FOR_EVERYONE:
+        elif renames_shared_folder:
             self.log(f"Renamed the group \"{group.name}\" to \"{new_name}\" for everyone. Its shared folder was "
                      "already named to match.")
         else:
-            self.log(f"Renamed the group \"{group.name}\" to \"{new_name}\" on this PC. Its shared folder wasn't "
-                     "touched.")
+            self.log(f"The group \"{group.name}\" is now \"{new_name}\" on this PC too, as its shared folder already "
+                     "says.")
         self.refresh()
         return True
 
@@ -1363,9 +1489,9 @@ class MainWindow(QMainWindow):
         if confirm:
             answer = QMessageBox.question(
                 self, "Forget group",
-                f"Forget the group \"{group.name}\" on this PC? Its worlds stop showing here.\n\nIts shared folder "
-                f"({group.path}) and its worlds aren't touched, and the other players keep the group. You can add "
-                "it again later with Groups > Add a shared group.")
+                f"Forget the group \"{group.display_name}\" on this PC? Its worlds stop showing here.\n\nIts shared "
+                f"folder ({group.path}) and its worlds aren't touched, and the other players keep the group. You can "
+                "join it again later with Settings > Groups > Join a group.")
             if answer != QMessageBox.StandardButton.Yes:
                 return False
         try:
@@ -1373,13 +1499,19 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Groups", f"Couldn't forget the group: {error}")
             return False
-        self.log(f"Forgot the group \"{group.name}\" on this PC. Its shared folder wasn't touched.")
+        self.log(f"Forgot the group \"{group.display_name}\" on this PC. Its shared folder wasn't touched.")
         self.refresh()
         return True
 
-    def rename_player(self):
-        name, accepted = QInputDialog.getText(self, "Player name", "Your player name:", text=self.identity.player_name)
-        if not accepted or not name.strip() or name.strip() == self.identity.player_name:
+    def rename_player(self, name=None):
+        """Change the player's default name (asks for it unless name is
+        given): their name in every group without one of its own."""
+        if name is None:
+            name, accepted = QInputDialog.getText(self, "Player name", "Your default player name:",
+                                                  text=self.identity.player_name)
+            if not accepted:
+                return
+        if not name.strip() or name.strip() == self.identity.player_name:
             return
         if self.phase != IDLE:
             QMessageBox.information(self, "Player name", "Change your name after this session.")
@@ -1389,7 +1521,8 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "Player name", str(error))
             return
-        self.log(f"Your player name is now {self.identity.player_name}. Others see it from your next claim.")
+        self.log(f"Your default player name is now {self.identity.player_name}. Others see it from your next claim "
+                 "(in groups where you haven't set a name of your own).")
         self._show_player()
 
     # --- Closing -----------------------------------------------------------------------------
@@ -1472,7 +1605,7 @@ class MainWindow(QMainWindow):
             self.log(f"Up to date (version {__version__}).")
             return
         if held_back_by:
-            group_names = {str(group.path).lower(): group.name for group in self.groups or []}
+            group_names = {str(group.path).lower(): group.display_name for group in self.groups or []}
             playing = "; ".join(
                 f"{item.player_name} in \"{item.world_name}\" ({group_names.get(str(item.group_root).lower(), '')}, "
                 f"version {item.app_version or 'older'})" for item in held_back_by)
@@ -1512,7 +1645,7 @@ class MainWindow(QMainWindow):
         """Get a verified copy of the release's build and copy it into every
         group's folder (off the window's thread), then install it (_update_ready)."""
         shared_roots = [group.path for group in self.groups or [] if group.path.is_dir()]
-        group_names = {str(group.path).lower(): group.name for group in self.groups or []}
+        group_names = {str(group.path).lower(): group.display_name for group in self.groups or []}
         player_name = self.identity.player_name
 
         def work():

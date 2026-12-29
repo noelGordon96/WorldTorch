@@ -71,7 +71,8 @@ class ConfigTests(TemporaryHomeTestCase):
                                   app_config.SharedGroup("Work Friends", friends)])
         self.assertEqual(app_config.load_groups(), groups)
         data = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
-        self.assertEqual(data["groups"][0], {"name": "Our Family", "path": str(family)})
+        self.assertEqual(data["groups"][0], {"name": "Our Family", "path": str(family), "nickname": "",
+                                             "player_name": ""})
         with self.assertRaises(ValueError):  # names tell the groups' worlds apart, so no two alike
             app_config.add_group("our family", self.root / "Elsewhere")
         renamed = app_config.add_group("The Family", family)  # same folder: renamed, not added twice
@@ -132,6 +133,67 @@ class ConfigTests(TemporaryHomeTestCase):
         with self.assertRaises(ValueError):  # never onto another group's folder
             app_config.move_group_folder(self.root / "WorldTorch (New)", Path(str(friends).upper()))
         self.assertEqual(app_config.load_groups(), groups)
+
+    def test_a_group_has_a_nickname_and_a_player_name_of_its_own(self):
+        family, friends = self.root / "WorldTorch (Our Family)", self.root / "WorldTorch (Work Friends)"
+        app_config.add_group("Our Family", family)
+        app_config.add_group("Work Friends", friends)
+        groups = app_config.set_group_nickname(family, "Family")
+        self.assertEqual([group.display_name for group in groups], ["Family", "Work Friends"])
+        self.assertEqual(groups[0].name, "Our Family")  # the name for everyone stays
+        with self.assertRaises(ValueError):  # two groups can't be called the same on this PC
+            app_config.set_group_nickname(friends, "family")
+        with self.assertRaises(ValueError):
+            app_config.rename_group(friends, "Family")
+        app_config.rename_group(family, "Work Friends")  # its nickname is what it's called here, so that's free
+        groups = app_config.set_group_player_name(friends, "  Noel at work ")
+        self.assertEqual(groups[1].player_name, "Noel at work")
+        moved = app_config.move_group_folder(friends, self.root / "WorldTorch (Moved)")[1]
+        self.assertEqual((moved.nickname, moved.player_name), ("", "Noel at work"))  # kept when the folder moves
+        readded = app_config.add_group("Work Friends", self.root / "WorldTorch (Moved)")[1]
+        self.assertEqual(readded.player_name, "Noel at work")  # and when it's added again
+        with self.assertRaises(ValueError):  # without its nickname it'd be called "Work Friends" too
+            app_config.set_group_nickname(family, "")
+        self.assertEqual(app_config.set_group_nickname(family, " Kin ")[0].display_name, "Kin")
+
+    def test_a_local_rename_from_before_nicknames_becomes_the_nickname(self):
+        family = prepare_shared_root(self.root / "WorldTorch (Our Family)", "Our Family")
+        unnamed = prepare_shared_root(self.root / "WorldTorch (Shared)")  # a marker without a name
+        app_config.write_config(groups=[{"name": "Family", "path": str(family)},  # renamed on this PC only
+                                        {"name": "Shared", "path": str(unnamed)}])
+        self.assertEqual(app_config.load_groups(), [app_config.SharedGroup("Our Family", family, nickname="Family"),
+                                                    app_config.SharedGroup("Shared", unnamed)])
+        app_config.save_groups(app_config.load_groups())
+        from worldtorch.shared_root import _write_marker_group_name
+        _write_marker_group_name(family, "Renamed Later")  # once saved, it isn't worked out again
+        self.assertEqual(app_config.load_groups()[0], app_config.SharedGroup("Our Family", family, nickname="Family"))
+
+    def test_the_player_has_the_groups_own_name_in_its_worlds(self):
+        from worldtorch.identity import identity_for_group, identity_for_world
+        identity = create_identity("Noel")
+        family, friends = self.root / "WorldTorch (Our Family)", self.root / "WorldTorch (Work Friends)"
+        app_config.add_group("Our Family", family)
+        app_config.add_group("Work Friends", friends)
+        app_config.set_group_player_name(friends, "Noel B")
+        at_work = identity_for_world(identity, friends / "Valheim" / "Coast")
+        self.assertEqual((at_work.player_id, at_work.player_name), (identity.player_id, "Noel B"))
+        self.assertEqual(identity_for_world(identity, family / "Valheim" / "Coast"), identity)  # the default name
+        self.assertEqual(identity_for_world(identity, self.root / "Elsewhere" / "Valheim" / "Coast"), identity)
+        self.assertEqual(identity_for_group(identity, None), identity)
+
+    def test_silent_update_and_the_game_launch_timeout_can_be_set(self):
+        self.assertTrue(app_config.silent_update())
+        app_config.set_silent_update(False)
+        self.assertFalse(app_config.silent_update())
+        self.assertEqual(app_config.game_start_timeout_minutes(), 2)
+        app_config.set_game_start_timeout_minutes(5)
+        self.assertEqual(app_config.game_start_timeout_minutes(), 5)
+        for wrong in (0, 31, 2.5, "5", True):
+            with self.assertRaises(ValueError):
+                app_config.set_game_start_timeout_minutes(wrong)
+        for written in (0, 2.5, "5", None, 100):  # edited by hand: anything unusable means the default
+            app_config.write_config(game_start_timeout_minutes=written)
+            self.assertEqual(app_config.game_start_timeout_minutes(), 2)
 
     def test_a_single_group_config_from_an_earlier_build_is_one_group(self):
         legacy = prepare_shared_root(self.root / "WorldTorch (Shared)")

@@ -948,11 +948,16 @@ class WindowSmokeTests(LocalSetupTestCase):
         groups = add_group("Work Friends", friends)
         window = MainWindow(self.noel, auto_refresh=False, groups=groups)
         self.addCleanup(window.deleteLater)
+        # Settings holds App settings and Groups: each group (its settings window), a divider, then create and join.
+        self.assertEqual([action.text() for action in window.settings_menu.actions()], ["App settings...", "Groups"])
         window._fill_groups_menu()
-        submenu = window.groups_menu.actions()[0].menu()
-        self.assertEqual([action.text() for action in submenu.actions()],
-                         ["Open its shared folder", "Rename this group...",
-                          "Forget this group on this PC..."])
+        actions = window.groups_menu.actions()
+        self.assertEqual([action.text() for action in actions],
+                         ["Our Family", "Work Friends", "", "Create new group...", "Join a group..."])
+        self.assertTrue(actions[2].isSeparator())
+        with mock.patch.object(window, "open_group_settings") as open_settings:
+            actions[1].trigger()
+        open_settings.assert_called_once_with(groups[1])
 
         with mock.patch("worldtorch.gui.main_window.QMessageBox.question",
                         return_value=QMessageBox.StandardButton.No):
@@ -1023,51 +1028,105 @@ class WindowSmokeTests(LocalSetupTestCase):
                              SharedGroup("Someone Else", other))  # renamed for everyone: it takes the new name
         self.assertEqual(load_groups(), [SharedGroup("AlfaSquad", alfa), missing])  # nothing saved by picking
 
-    def test_rename_a_group_on_this_pc(self):
-        from worldtorch.app_config import add_group, load_groups
-        from worldtorch.gui.main_window import PLAYING, RENAME_ON_THIS_PC_ONLY, MainWindow
+    def test_a_groups_nickname_and_player_name_are_set_on_this_pc(self):
+        from types import SimpleNamespace
+        from worldtorch.app_config import SharedGroup, add_group, load_groups
+        from worldtorch.gui.main_window import PLAYING, MainWindow
         from worldtorch.shared_root import prepare_shared_root, read_group_name
-        shared = prepare_shared_root(self.root / "WorldTorch (Shared)")
+        shared = prepare_shared_root(self.root / "WorldTorch (Shared)", "Shared")
         friends = prepare_shared_root(self.root / "WorldTorch (Work Friends)", "Work Friends")
-        add_group("WorkTorch (Shared)", shared)
+        add_group("Shared", shared)
         groups = add_group("Work Friends", friends)
         window = MainWindow(self.noel, auto_refresh=False, groups=groups)
         self.addCleanup(window.deleteLater)
 
-        # The folder's name matches, but its marker has no name yet, so it's asked: only on this PC.
-        with mock.patch("worldtorch.gui.main_window.QInputDialog.getText", return_value=("Shared", True)), \
-                mock.patch("worldtorch.gui.main_window.ask_about_renaming_group_folder",
-                           return_value=RENAME_ON_THIS_PC_ONLY) as ask, \
+        # The name is unchanged, so nothing is renamed for everyone: only this PC's nickname and player name change.
+        with mock.patch("worldtorch.gui.main_window.ask_about_renaming_group_folder") as ask, \
                 mock.patch.object(window, "refresh"):
-            self.assertTrue(window.rename_group(groups[0]))
-        ask.assert_called_once()
-        self.assertEqual([(group.name, group.path) for group in load_groups()],
-                         [("Shared", shared), ("Work Friends", friends)])  # same folders, same order
+            self.assertTrue(window.apply_group_settings(groups[0], "Shared", "Shared", "Our lot", "Noel S"))
+        ask.assert_not_called()
+        self.assertEqual(load_groups(), [SharedGroup("Shared", shared, "Our lot", "Noel S"),
+                                         SharedGroup("Work Friends", friends)])  # same folders, same order
         self.assertEqual(window.groups, load_groups())
+        self.assertEqual(read_group_name(shared), "Shared")  # nothing changes for anyone else
         window._fill_groups_menu()
-        self.assertEqual(window.groups_menu.actions()[0].text(), "Shared")
-        self.assertIsNone(read_group_name(shared))  # the shared folder's marker isn't touched
+        self.assertEqual(window.groups_menu.actions()[0].text(), "Our lot")
+        in_shared = window._identity_for(SimpleNamespace(folder=shared / "Valheim" / "Coast"))
+        self.assertEqual((in_shared.player_id, in_shared.player_name), (self.noel.player_id, "Noel S"))
+        self.assertEqual(window._identity_for(SimpleNamespace(folder=friends / "Valheim" / "Coast")), self.noel)
 
-        with mock.patch("worldtorch.gui.main_window.QMessageBox.warning") as warning:
-            self.assertFalse(window.rename_group(window.groups[0], "work friends"))  # names stay unique
+        with mock.patch("worldtorch.gui.main_window.QMessageBox.warning") as warning:  # names here stay unique
+            self.assertFalse(window.apply_group_settings(window.groups[1], "Work Friends", "Work Friends", "our lot",
+                                                         ""))
         warning.assert_called_once()
-        with mock.patch("worldtorch.gui.main_window.QInputDialog.getText", return_value=("Other", False)):
-            self.assertFalse(window.rename_group(window.groups[0]))  # cancelled
         window.phase = PLAYING
         with mock.patch("worldtorch.gui.main_window.QMessageBox.information") as information:
-            self.assertFalse(window.rename_group(window.groups[0], "Other"))  # not during a session
+            self.assertFalse(window.apply_group_settings(window.groups[1], "Work Friends", "Work Friends", "",
+                                                         "Other"))  # not during a session
         information.assert_called_once()
-        self.assertEqual([group.name for group in load_groups()], ["Shared", "Work Friends"])
+        self.assertEqual(load_groups()[1], SharedGroup("Work Friends", friends))
+
+    def test_the_settings_windows_show_and_collect_the_settings(self):
+        from worldtorch.app_config import SharedGroup, game_start_timeout_minutes, silent_update
+        from worldtorch.gui.main_window import MainWindow
+        from worldtorch.gui.settings_windows import AppSettings, AppSettingsDialog, GroupSettingsDialog
+        from worldtorch.identity import create_identity
+        from worldtorch.shared_root import prepare_shared_root
+        identity = create_identity("Noel")
+        window = MainWindow(identity, auto_refresh=False, groups=[])
+        self.addCleanup(window.deleteLater)
+
+        current = AppSettings("Noel", True, 2, "0.2.0.dev2", self.root / "not installed", self.root,
+                              self.root / "worldtorch.log")
+        opened = []
+        dialog = AppSettingsDialog(None, current, open_path=opened.append)
+        self.addCleanup(dialog.deleteLater)
+        self.assertFalse(dialog.uninstall_button.isEnabled())  # until the uninstall flow is built
+        self.assertFalse(dialog.install_folder_button.isEnabled())  # not installed here
+        self.assertFalse(dialog.log_button.isEnabled())  # no log file yet
+        dialog.settings_folder_button.click()
+        self.assertEqual(opened, [str(self.root)])
+        self.assertEqual(dialog.chosen(), current)  # nothing changed yet
+        dialog.player_name_edit.setText(" Noel B ")
+        dialog.silent_update_check.setChecked(False)
+        dialog.timeout_spin.setValue(5)
+        with mock.patch.object(window, "refresh"):
+            window.apply_app_settings(current, dialog.chosen())
+        self.assertFalse(silent_update())
+        self.assertEqual(game_start_timeout_minutes(), 5)
+        self.assertEqual(window.identity.player_name, "Noel B")
+        self.assertIn("Noel B", window.player_button.text())
+
+        old = prepare_shared_root(self.root / "WorldTorch (Old)", "Old")
+        group = SharedGroup("Old", old, player_name="Noel O")
+        moved = SharedGroup("New", self.root / "WorldTorch (New)", player_name="Noel O")
+        forget = mock.Mock(return_value=True)
+        dialog = GroupSettingsDialog(None, group, "Old", "Noel B", change_folder=lambda chosen: moved, forget=forget,
+                                     open_path=opened.append)
+        self.addCleanup(dialog.deleteLater)
+        self.assertEqual(dialog.chosen(), ("Old", "", "Noel O"))
+        self.assertIn("Noel B", dialog.player_name_edit.placeholderText())  # the default name, if left empty
+        dialog.open_folder_button.click()
+        self.assertEqual(opened[-1], str(old))
+        dialog._change_group_folder()  # found under its new name: the unedited name follows it
+        self.assertEqual((dialog.group, dialog.group_name, dialog.chosen()[0]), (moved, "New", "New"))
+        self.assertFalse(dialog.open_folder_button.isEnabled())  # its new folder isn't there in this test
+        dialog._forget_group()
+        forget.assert_called_once_with(moved)
+        self.assertTrue(dialog.forgotten)
 
     def test_renaming_a_group_for_everyone_renames_its_marker_and_folder(self):
         from worldtorch.app_config import add_group, load_groups
         from worldtorch.gui import main_window
-        from worldtorch.gui.main_window import RENAME_FOR_EVERYONE, RENAME_ON_THIS_PC_ONLY, MainWindow
+        from worldtorch.app_config import rename_group
+        from worldtorch.gui.main_window import PLAYING, RENAME_FOR_EVERYONE, MainWindow
         from worldtorch.profiles import load_profile
         from worldtorch.shared_root import find_world_folders, prepare_shared_root, read_group_name, world_folder
         old = prepare_shared_root(self.root / "WorldTorch (Old)", "Old")
         create_world(world_folder(old, load_profile("valheim"), "Coast"), "Coast", "valheim")
-        groups = add_group("Old", old)
+        friends = prepare_shared_root(self.root / "WorldTorch (Work Friends)", "Work Friends")
+        add_group("Old", old)
+        groups = add_group("Work Friends", friends)
         window = MainWindow(self.noel, auto_refresh=False, groups=groups)
         self.addCleanup(window.deleteLater)
 
@@ -1077,34 +1136,43 @@ class WindowSmokeTests(LocalSetupTestCase):
         ask.assert_called_once()
         self.assertIn("WorldTorch (Crew)", ask.call_args.args)
         self.assertEqual(load_groups()[0].name, "Old")
+        self.assertEqual(read_group_name(old), "Old")
 
-        # Only on this PC: the name changes, the folder doesn't.
-        with mock.patch.object(main_window, "ask_about_renaming_group_folder", return_value=RENAME_ON_THIS_PC_ONLY), \
-                mock.patch.object(window, "refresh"):
-            self.assertTrue(window.rename_group(window.groups[0], "Crew"))
-        self.assertEqual([(group.name, group.path) for group in load_groups()], [("Crew", old)])
-        self.assertEqual(read_group_name(old), "Old")  # nothing changes for anyone else
+        # Not to another group's name, nor a name no folder can have, nor during a session, nor once cancelled.
+        with mock.patch("worldtorch.gui.main_window.QMessageBox.warning") as warning:
+            self.assertFalse(window.rename_group(window.groups[0], "work friends"))
+            self.assertFalse(window.rename_group(window.groups[0], "???"))
+        self.assertEqual(warning.call_count, 2)
+        with mock.patch("worldtorch.gui.main_window.QInputDialog.getText", return_value=("Crew", False)):
+            self.assertFalse(window.rename_group(window.groups[0]))
+        window.phase = PLAYING
+        with mock.patch("worldtorch.gui.main_window.QMessageBox.information") as information:
+            self.assertFalse(window.rename_group(window.groups[0], "Crew"))
+        information.assert_called_once()
+        window.phase = "idle"
+        self.assertEqual([group.name for group in load_groups()], ["Old", "Work Friends"])
 
         # For everyone: the marker gets the name and the folder is renamed to WorldTorch (<name>); this PC follows.
         with mock.patch.object(main_window, "ask_about_renaming_group_folder", return_value=RENAME_FOR_EVERYONE), \
                 mock.patch.object(window, "refresh"):
             self.assertTrue(window.rename_group(window.groups[0], "Crew"))
         renamed = self.root / "WorldTorch (Crew)"
-        self.assertEqual([(group.name, group.path) for group in load_groups()], [("Crew", renamed)])
+        self.assertEqual([(group.name, group.path) for group in load_groups()],
+                         [("Crew", renamed), ("Work Friends", friends)])
         self.assertEqual(window.groups, load_groups())
         self.assertFalse(old.exists())
         self.assertEqual(read_group_name(renamed), "Crew")
         self.assertEqual(len(find_world_folders(renamed)), 1)  # its world is found in the renamed folder
 
-        # Renamed back to the name its folder and marker already have: no question to ask.
-        with mock.patch.object(main_window, "ask_about_renaming_group_folder", return_value=RENAME_ON_THIS_PC_ONLY), \
-                mock.patch.object(window, "refresh"):
-            self.assertTrue(window.rename_group(window.groups[0], "Other"))
+        # This PC's record differs from the name its folder and marker already have: it's corrected, no question.
+        window.groups = rename_group(renamed, "Other")
         with mock.patch.object(main_window, "ask_about_renaming_group_folder") as ask, \
                 mock.patch.object(window, "refresh"):
             self.assertTrue(window.rename_group(window.groups[0], "Crew"))
+            self.assertFalse(window.rename_group(window.groups[0], "Crew"))  # nothing left to rename
         ask.assert_not_called()
-        self.assertEqual([(group.name, group.path) for group in load_groups()], [("Crew", renamed)])
+        self.assertEqual([(group.name, group.path) for group in load_groups()],
+                         [("Crew", renamed), ("Work Friends", friends)])
 
     def test_the_starting_game_message_stays_on_top(self):
         from PySide6.QtCore import Qt
@@ -1133,7 +1201,8 @@ class WindowSmokeTests(LocalSetupTestCase):
             self.assertEqual(ask_about_renaming_group_folder(
                 None, SharedGroup("Old", self.root / folder), "Crew", "WorldTorch (Crew)"), RENAME_FOR_EVERYONE)
         (renaming, renaming_buttons), (marker_only, _) = seen
-        self.assertIn("Only on this PC", renaming_buttons)
+        self.assertEqual(renaming_buttons, ["Rename for everyone", "Cancel"])  # a nickname is for this PC only
+        self.assertIn("local nickname", renaming)
         self.assertIn("every other member of the group will need to reconnect", renaming)
         self.assertNotIn("reconnect theirs", marker_only)  # the folder keeps its name: nobody reconnects
         self.assertIn("nobody needs to reconnect", marker_only)

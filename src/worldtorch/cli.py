@@ -14,7 +14,7 @@ from .claims import (
     HEARTBEAT_INTERVAL_SECONDS, STALE_AFTER_SECONDS, ClaimKind, ClaimObserver, describe_time_away, is_superseded,
 )
 from .identity import (
-    APP_HOME_ENVIRONMENT_VARIABLE, create_identity, identity_path, load_identity, rename_player,
+    APP_HOME_ENVIRONMENT_VARIABLE, create_identity, identity_for_world, identity_path, load_identity, rename_player,
 )
 from .lock import LockOutcome, clear_maintenance, find_conflicted_copies, set_maintenance
 from .overrides import read_overrides
@@ -238,8 +238,8 @@ def _print_heartbeat_report(lock, report):
 
 
 def _prepare_session(arguments):
-    identity = _require_identity()
     world, provider = _open(arguments.folder)
+    identity = identity_for_world(_require_identity(), world.folder)  # the group's own name for the player, if set
     profile = load_profile(world.game_profile)
     save_folder = game_save_folder(profile)
     if save_folder is None:
@@ -440,8 +440,8 @@ def command_upload(arguments):
 
 
 def command_maintenance(arguments):
-    identity = _require_identity()
     world, provider = _open(arguments.folder)
+    identity = identity_for_world(_require_identity(), world.folder)
     if arguments.action == "on":
         result = set_maintenance(world, identity, provider, arguments.note)
         print(result.message)

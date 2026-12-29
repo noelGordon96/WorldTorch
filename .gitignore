@@ -16,7 +16,8 @@
 # Player identity, settings, and claims. In normal use these live in
 # AppData or the shared world folder, never here. These patterns catch
 # copies made while developing or testing.
-identity.*
+identity.json
+/config.json
 settings.ini
 settings.local.*
 *.local.*

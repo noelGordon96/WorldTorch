@@ -15,13 +15,14 @@ before world IDs use it.
 
 import argparse
 import sys
+from dataclasses import replace
 
 from pathlib import Path
 
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from .. import __version__, installation
-from ..app_config import SharedGroup, add_group, load_groups, same_folder, save_groups
+from ..app_config import add_group, load_groups, same_folder, save_groups
 from ..identity import load_identity
 from ..shared_root import find_world_folders, group_name_from_folder, is_shared_root, read_group_name
 from ..shortcuts import ShortcutError, create_start_menu_shortcut
@@ -101,38 +102,40 @@ def name_for_moved_group(group, new_folder):
     return group.name
 
 
-def pick_moved_group_folder(group, other_groups=()):
+def pick_moved_group_folder(group, other_groups=(), parent=None):
     """Ask where a group's shared folder is now. Returns the group at its new
-    folder (named as name_for_moved_group says), or None if the player
+    folder (named as name_for_moved_group says, keeping its nickname and
+    player name), or None if the player
     cancelled. A folder another of the player's groups (other_groups) already
     uses is refused: a missing folder is never swapped for another group's.
     A folder whose marker names a different group is only used once the
     player confirms (its group may have been renamed for everyone)."""
+    shown = group.display_name
     while True:
-        chosen = QFileDialog.getExistingDirectory(None, f"Where is the shared folder of \"{group.name}\" now?",
+        chosen = QFileDialog.getExistingDirectory(parent, f"Where is the shared folder of \"{shown}\" now?",
                                                   str(group.path.parent))
         if not chosen:
             return None
         if not is_shared_root(chosen):
-            QMessageBox.warning(None, APPLICATION_NAME, f"{chosen} isn't a group's shared folder. Pick the folder "
+            QMessageBox.warning(parent, APPLICATION_NAME, f"{chosen} isn't a group's shared folder. Pick the folder "
                                 "named WorldTorch (group name).")
             continue
         taken = next((other for other in other_groups if same_folder(other.path, chosen)), None)
         if taken is not None:
-            QMessageBox.warning(None, APPLICATION_NAME, f"{chosen} is the shared folder of your group "
-                                f"\"{taken.name}\", so it can't be \"{group.name}\"'s too. Pick \"{group.name}\"'s "
+            QMessageBox.warning(parent, APPLICATION_NAME, f"{chosen} is the shared folder of your group "
+                                f"\"{taken.display_name}\", so it can't be \"{shown}\"'s too. Pick \"{shown}\"'s "
                                 "own folder, or, if it's gone, choose Remove from this PC.")
             continue
         named = read_group_name(chosen)
         if named and named.casefold() != group.name.casefold():
             answer = QMessageBox.question(
-                None, APPLICATION_NAME,
+                parent, APPLICATION_NAME,
                 f"{chosen} is the shared folder of the group \"{named}\", not \"{group.name}\".\n\nUse it for "
-                f"\"{group.name}\" anyway? Only if that's the same group under a new name (say, it was renamed for "
-                f"everyone); it'll be called \"{named}\" here.")
+                f"\"{shown}\" anyway? Only if that's the same group under a new name (say, it was renamed for "
+                f"everyone); its name becomes \"{named}\".")
             if answer != QMessageBox.StandardButton.Yes:
                 continue
-        return SharedGroup(name_for_moved_group(group, chosen), Path(chosen))
+        return replace(group, name=name_for_moved_group(group, chosen), path=Path(chosen))
 
 
 def ask_about_missing_group(group, other_groups=()):
@@ -146,7 +149,7 @@ def ask_about_missing_group(group, other_groups=()):
         box = QMessageBox()
         box.setWindowTitle(APPLICATION_NAME)
         box.setIcon(QMessageBox.Icon.Question)
-        box.setText(f"The shared folder of your group \"{group.name}\" isn't at {group.path}.")
+        box.setText(f"The shared folder of your group \"{group.display_name}\" isn't at {group.path}.")
         box.setInformativeText(
             "Find it: pick where the folder is now (if it moved, or OneDrive put it somewhere else).\n"
             "Remove from this PC: forget the group here. Its shared folder and worlds aren't touched, and you can "
@@ -182,7 +185,7 @@ def choose_groups(ask_missing=ask_about_missing_group):
         group = ask_first_group()
         if group is None:
             return None
-        return add_group(group.name, group.path)
+        return add_group(group.name, group.path, group.nickname)
     kept = []
     changed = False
     for index, group in enumerate(groups):

@@ -3,8 +3,17 @@ groups they belong to, and where each game saves on this PC.
 
 A player can belong to several groups (sets of friends), each with its own
 shared folder (see shared_root.py). The config lists them as
-    "groups": [{"name": "Weekend Crew", "path": "<the group's shared folder>"}, ...]
-with each path as the folder is on this PC.
+    "groups": [{"name": "Weekend Crew", "path": "<the group's shared folder>",
+                "nickname": "", "player_name": ""}, ...]
+with each path as the folder is on this PC. The name is the group's name for
+everyone (the one in its shared folder's marker file, as this PC last set or
+saw it). The nickname, if any, is what the group is called on this PC only,
+shown instead of its name (SharedGroup.display_name). The player name, if
+any, is the name the player goes by in that group's worlds, instead of the
+config's own player_name, the default (identity.identity_for_group). A
+group saved by a build before nicknames, whose name differs from the one in
+its folder's marker file, was renamed on this PC only: that name becomes its
+nickname, and the marker's name its name (load_groups).
 
 Every world of a game saves to the same folder on a PC, so the save folder
 is one setting per game, not per world:
@@ -19,6 +28,11 @@ missing); false asks the player before each update is downloaded
 written into the config, as true, the first time the config is saved
 without it, so the player can find it.
 
+    "game_start_timeout_minutes": 2
+how long the window waits for the game to start before offering to put the
+world back (game_start_timeout_minutes; 2 when it's missing or not a
+whole number from 1 to 30). Both are set in the window's App settings.
+
 It never goes in the shared folder: a synced config would make every player
 the same player. Earlier builds kept the identity alone in identity.json;
 that file is still read when there's no config.json yet, and its values are
@@ -28,7 +42,7 @@ until the groups are first saved.
 """
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .json_files import read_json, write_json_atomically
@@ -37,6 +51,12 @@ CONFIG_FORMAT_VERSION = 1
 CONFIG_FILE_NAME = "config.json"
 LEGACY_IDENTITY_FILE_NAME = "identity.json"
 SILENT_UPDATE_KEY = "silent_update"
+GAME_START_TIMEOUT_MINUTES_KEY = "game_start_timeout_minutes"
+# How long the window waits for the game to start before offering to put the world back (Steam hanging,
+# a failed launch). Launch times differ between PCs; this is a safe pick, changed in App settings.
+DEFAULT_GAME_START_TIMEOUT_MINUTES = 2
+MINIMUM_GAME_START_TIMEOUT_MINUTES = 1
+MAXIMUM_GAME_START_TIMEOUT_MINUTES = 30
 
 # Set this to keep a separate config, e.g. to act as a second player when
 # testing on one PC.
@@ -96,10 +116,18 @@ def write_config(**values):
 
 @dataclass(frozen=True)
 class SharedGroup:
-    """A group of friends this player belongs to: its name, and where its
-    shared folder is on this PC."""
+    """A group of friends this player belongs to: its name (for everyone),
+    where its shared folder is on this PC, its nickname on this PC (if any)
+    and the player's name in it (if any; otherwise their default name)."""
     name: str
     path: Path
+    nickname: str = ""
+    player_name: str = ""
+
+    @property
+    def display_name(self):
+        """What the group is called on this PC: its nickname, or else its name."""
+        return self.nickname or self.name
 
 
 def same_folder(first, second):
@@ -110,22 +138,31 @@ def same_folder(first, second):
 def load_groups():
     """The player's groups, in the order they were added. A config from a
     single-group build gives that one group, named from its marker file or
-    its folder."""
+    its folder. A group saved before nicknames, renamed on this PC only (its
+    name isn't the one in its folder's marker file), gets that name as its
+    nickname and the marker's name as its name."""
     data = read_config()
+    from .shared_root import group_name_from_folder, read_group_name  # imported here: shared_root needs this module
     if "groups" not in data:
         legacy = data.get("shared_root")
         if not legacy:
             return []
-        from .shared_root import group_name_from_folder, read_group_name  # imported here: shared_root needs this module
         return [SharedGroup(read_group_name(legacy) or group_name_from_folder(legacy), Path(legacy))]
     groups = []
     for entry in data.get("groups") or []:
         try:
             name, path = str(entry["name"]).strip(), Path(entry["path"])
-        except (KeyError, TypeError):
+            nickname = str(entry.get("nickname") or "").strip()
+            player_name = str(entry.get("player_name") or "").strip()
+        except (AttributeError, KeyError, TypeError):
             continue  # a damaged entry; the rest still load
-        if name:
-            groups.append(SharedGroup(name, path))
+        if not name:
+            continue
+        if "nickname" not in entry:  # saved before nicknames: a name only this PC used becomes the nickname
+            named = read_group_name(path)
+            if named and named != name:
+                name, nickname = named, name
+        groups.append(SharedGroup(name, path, nickname, player_name))
     return groups
 
 
@@ -139,53 +176,84 @@ def save_groups(groups):
             raise ValueError("A group needs a name.")
         if any(same_folder(group.path, other.path) for other in groups[:index]):
             raise ValueError(f"Two groups can't use the same folder ({group.path}).")
-    write_config(groups=[{"name": group.name.strip(), "path": str(group.path)} for group in groups])
+    write_config(groups=[{"name": group.name.strip(), "path": str(group.path), "nickname": group.nickname.strip(),
+                          "player_name": group.player_name.strip()} for group in groups])
 
 
-def add_group(name, folder):
-    """Add a group, or rename the one already at that folder. Two groups
-    can't share a name, since a world's card tells them apart by it.
-    Returns the new list of groups."""
-    name, folder = name.strip(), Path(folder)
+def _check_display_name_free(display_name, groups, folder=None):
+    """Raise ValueError if another group (not the one at folder) is already
+    called display_name on this PC: a world's card tells groups apart by it."""
+    if any(group.display_name.casefold() == display_name.casefold()
+           and (folder is None or not same_folder(group.path, folder)) for group in groups):
+        raise ValueError(f"You already have a group called \"{display_name}\".")
+
+
+def add_group(name, folder, nickname=""):
+    """Add a group, or rename the one already at that folder (keeping its
+    player name, and its nickname unless one is given). Two groups can't be
+    called the same on this PC (display_name). Returns the new list of groups."""
+    name, folder, nickname = name.strip(), Path(folder), nickname.strip()
     if not name:
         raise ValueError("A group needs a name.")
+    existing = next((group for group in load_groups() if same_folder(group.path, folder)), None)
     groups = [group for group in load_groups() if not same_folder(group.path, folder)]
-    if any(group.name.casefold() == name.casefold() for group in groups):
-        raise ValueError(f"You already have a group called \"{name}\".")
-    groups.append(SharedGroup(name, folder))
+    group = SharedGroup(name, folder, nickname or (existing.nickname if existing else ""),
+                        existing.player_name if existing else "")
+    _check_display_name_free(group.display_name, groups)
+    groups.append(group)
+    save_groups(groups)
+    return groups
+
+
+def _change_group(folder, **changes):
+    """Change some of the group at that folder's fields (SharedGroup's),
+    keeping its place in the list. Returns the new list of groups."""
+    groups = load_groups()
+    if not any(same_folder(group.path, folder) for group in groups):
+        raise ValueError(f"There's no group at {folder} on this PC.")
+    groups = [replace(group, **changes) if same_folder(group.path, folder) else group for group in groups]
     save_groups(groups)
     return groups
 
 
 def rename_group(folder, new_name):
-    """Rename the group at that folder on this PC, keeping its place in the
-    list and its folder. The shared folder isn't touched (not its name, nor
-    the name in its marker file). Two groups can't share a name.
-    Returns the new list of groups."""
+    """Record the group at that folder's new name (for everyone: the shared
+    folder's marker is renamed separately, shared_root.rename_shared_root),
+    keeping its place in the list, its folder and its nickname. Two groups
+    can't be called the same on this PC. Returns the new list of groups."""
     new_name = new_name.strip()
     if not new_name:
         raise ValueError("A group needs a name.")
     groups = load_groups()
-    if not any(same_folder(group.path, folder) for group in groups):
-        raise ValueError(f"There's no group at {folder} on this PC.")
-    if any(group.name.casefold() == new_name.casefold() and not same_folder(group.path, folder) for group in groups):
-        raise ValueError(f"You already have a group called \"{new_name}\".")
-    groups = [SharedGroup(new_name, group.path) if same_folder(group.path, folder) else group for group in groups]
-    save_groups(groups)
-    return groups
+    group = next((group for group in groups if same_folder(group.path, folder)), None)
+    if group is not None:
+        _check_display_name_free(replace(group, name=new_name).display_name, groups, folder)
+    return _change_group(folder, name=new_name)
+
+
+def set_group_nickname(folder, nickname):
+    """Call the group at that folder nickname on this PC only (empty: no
+    nickname, so it's called by its name). Two groups can't be called the
+    same on this PC. Returns the new list of groups."""
+    nickname = nickname.strip()
+    groups = load_groups()
+    group = next((group for group in groups if same_folder(group.path, folder)), None)
+    if group is not None:
+        _check_display_name_free(replace(group, nickname=nickname).display_name, groups, folder)
+    return _change_group(folder, nickname=nickname)
+
+
+def set_group_player_name(folder, player_name):
+    """The player's name in the group at that folder (empty: their default
+    name). Returns the new list of groups."""
+    return _change_group(folder, player_name=player_name.strip())
 
 
 def move_group_folder(folder, new_folder):
     """Point the group at that folder at new_folder instead (say, after its
-    shared folder was renamed), keeping its name and its place in the list.
-    Returns the new list of groups."""
-    groups = load_groups()
-    if not any(same_folder(group.path, folder) for group in groups):
-        raise ValueError(f"There's no group at {folder} on this PC.")
-    groups = [SharedGroup(group.name, Path(new_folder)) if same_folder(group.path, folder) else group
-              for group in groups]
-    save_groups(groups)
-    return groups
+    shared folder was renamed), keeping its name, nickname, player name and
+    its place in the list. Returns the new list of groups."""
+    return _change_group(folder, path=Path(new_folder))
 
 
 def remove_group(folder):
@@ -231,3 +299,28 @@ def silent_update():
     if isinstance(value, str):
         return value.strip().lower() not in ("false", "no", "off", "0")
     return value is not False and value != 0
+
+
+def set_silent_update(silent):
+    """Install updates at startup without asking (True), or ask first (False)."""
+    write_config(**{SILENT_UPDATE_KEY: bool(silent)})
+
+
+def game_start_timeout_minutes():
+    """How long the window waits for the game to start, in minutes: the
+    config's setting if it's a whole number from 1 to 30, else the default."""
+    value = read_config().get(GAME_START_TIMEOUT_MINUTES_KEY, DEFAULT_GAME_START_TIMEOUT_MINUTES)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value):
+        return DEFAULT_GAME_START_TIMEOUT_MINUTES
+    if not MINIMUM_GAME_START_TIMEOUT_MINUTES <= value <= MAXIMUM_GAME_START_TIMEOUT_MINUTES:
+        return DEFAULT_GAME_START_TIMEOUT_MINUTES
+    return int(value)
+
+
+def set_game_start_timeout_minutes(minutes):
+    """Set how long the window waits for the game to start (whole minutes, 1 to 30)."""
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or not (
+            MINIMUM_GAME_START_TIMEOUT_MINUTES <= minutes <= MAXIMUM_GAME_START_TIMEOUT_MINUTES):
+        raise ValueError(f"The game launch timeout must be {MINIMUM_GAME_START_TIMEOUT_MINUTES} to "
+                         f"{MAXIMUM_GAME_START_TIMEOUT_MINUTES} minutes.")
+    write_config(**{GAME_START_TIMEOUT_MINUTES_KEY: minutes})
